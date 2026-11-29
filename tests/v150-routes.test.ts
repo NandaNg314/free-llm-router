@@ -78,12 +78,12 @@ function makeSseChatResponse(content: string, model = 'deepseek-v4.1-flash'): Re
   })
 }
 
-test('版本同步：APP_VERSION 与 /version 端点返回 1.5.0', async () => {
-  assert.equal(APP_VERSION, '1.5.0')
+test('版本同步：APP_VERSION 与 /version 端点与 package.json 一致', async () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'package.json'), 'utf8')) as {
     version: string
   }
-  assert.equal(pkg.version, '1.5.0')
+  assert.ok(pkg.version.length > 0)
+  assert.equal(APP_VERSION, pkg.version)
 
   const dbPath = tmpDbPath('version')
   const rt = createNodeRuntime(dbPath)
@@ -91,7 +91,7 @@ test('版本同步：APP_VERSION 与 /version 端点返回 1.5.0', async () => {
     const res = await worker.fetch(new Request('http://localhost/version'), rt.env, makeCtx())
     assert.equal(res.status, 200)
     const body = (await res.json()) as { name: string; version: string }
-    assert.equal(body.version, '1.5.0')
+    assert.equal(body.version, pkg.version)
   } finally {
     rt.db.close()
     cleanupDb(dbPath)
