@@ -397,3 +397,64 @@ test('猫猫旅行与盲盒（db08e48）：record_id 透传、travel/config 动�
     m.restore()
   }
 })
+
+test('动态队列剪枝：老号只保留日常核心步，未下发/已领成长任务 0 请求跳过，待做/可领任务精准保留', async () => {
+  const { planGrowth, pruneQueueByTaskSnapshot } = await import('../src/taskrunner/plans.ts')
+  // 模拟 planGrowth({ includeRealChat: true }) 去掉首步 listTasks 后的剩余队列
+  const fullQueue = planGrowth({ includeRealChat: true }).slice(1)
+
+  // 场景 1：老号（官方列表只剩 1 个已领的 first_buddy + 1 个未领的公众号关注任务，没有任何待做的成长任务）
+  const oldAcc = pruneQueueByTaskSnapshot(fullQueue, [
+    { taskCode: 'first_buddy', claimed: true, claimable: false, locked: false, acceptStatus: 'accepted' },
+    { taskCode: 'wb_wechat_oa_subscribe_task', claimed: false, claimable: false, locked: false, acceptStatus: 'accepted' },
+  ])
+  assert.deepEqual(
+    oldAcc.queue.map((s) => s.action),
+    ['checkin', 'makeup', 'buddyBox', 'travel', 'redeemStreak', 'lottery', 'balance'],
+    '老号应只保留 7 个核心日常步骤，剪掉 acceptPending 与全部未下发/已领成长任务',
+  )
+  assert.ok(oldAcc.skippedSteps >= 45, `老号应至少跳过 45 步，实际 ${oldAcc.skippedSteps}`)
+
+  // 场景 2：新号（chat_5 待做且 not_accepted；Library_read 已达标可领；Sequential_Tasks_1 待做 + Sequential_Tasks_2 locked）
+  const newAcc = pruneQueueByTaskSnapshot(fullQueue, [
+    { taskCode: 'chat_5', claimed: false, claimable: false, locked: false, acceptStatus: 'not_accepted' },
+    { taskCode: 'Library_read', claimed: false, claimable: true, locked: false, acceptStatus: 'accepted' },
+    { taskCode: 'Sequential_Tasks_1', claimed: false, claimable: false, locked: false, acceptStatus: 'accepted' },
+    { taskCode: 'Sequential_Tasks_2', claimed: false, claimable: false, locked: true, acceptStatus: 'accepted' },
+  ])
+  const actions = newAcc.queue.map((s) => `${s.code}:${s.action}`)
+  assert.ok(actions.includes('_probe:acceptPending'), '有 not_accepted 任务时必须保留 acceptPending')
+  assert.ok(actions.includes('chat_5:chat5') && actions.includes('chat_5:verifyAndClaim'), '待做任务保留上报+领奖')
+  assert.ok(!actions.includes('Library_read:libraryRead') && actions.includes('Library_read:verifyAndClaim'), '已达标任务跳过重复上报、只留领奖')
+  assert.ok(actions.includes('Sequential_Tasks_1:sequentialTask1') && actions.includes('Sequential_Tasks_2:sequentialTask2'), '前置 1 待做时保留顺序任务 2')
+  assert.ok(!actions.includes('expert_5:expert5'), '未下发的真实对话任务必须被剪掉，绝不白烧配额')
+})
+
+test('listTasks 动作成功时附带 tasksSnapshot 供 TaskRunnerDO 剪枝', async () => {
+  const m = installFetchMock((call) => {
+    const isMp = call.headers['x-client-platform'] === 'miniprogram' || call.headers['x-platform'] === 'wechatmp'
+    if (isMp) return json({ code: 0, data: { tasks: [] } })
+    return json({
+      code: 0,
+      data: {
+        tasks: [
+          { task_code: 'chat_5', current: 5, target: 5, accept_status: 'accepted', status: 'claimed', reward_credit: 100 },
+          { task_code: 'skill_share', current: 0, target: 1, accept_status: 'not_accepted', reward_credit: 50 },
+        ],
+      },
+    })
+  })
+  try {
+    const res = await executeAction(
+      { code: '_probe', action: 'listTasks', delayMs: 0 },
+      { uid: 'u-cn', nickname: 'n', realm: 'cn', accessToken: 't', now: Date.now() },
+      {} as Env,
+    )
+    assert.equal(res.ok, true)
+    assert.ok(Array.isArray(res.tasksSnapshot), 'listTasks 必须附带 tasksSnapshot')
+    assert.equal(res.tasksSnapshot?.length, 2)
+    assert.equal(res.tasksSnapshot?.find((t) => t.taskCode === 'skill_share')?.acceptStatus, 'not_accepted')
+  } finally {
+    m.restore()
+  }
+})

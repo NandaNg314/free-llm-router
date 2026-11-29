@@ -80,7 +80,7 @@ import {
   inNightWindow,
 } from '../upstream/realtime.js'
 import { verifyAndClaim } from './verify.js'
-import type { TaskStep } from './steps.js'
+import type { TaskSnapshotItem, TaskStep } from './steps.js'
 
 /** 执行一步所需的账号上下文。 */
 export interface ActionContext {
@@ -95,6 +95,8 @@ export interface ActionContext {
 export interface ActionResult {
   ok: boolean
   detail: string
+  /** 仅 `listTasks` 成功时附带上游真实任务列表快照，用于动态剪枝未下发/已领成长任务。 */
+  tasksSnapshot?: TaskSnapshotItem[]
 }
 
 /**
@@ -282,6 +284,13 @@ const ACTIONS: Record<string, ActionHandler> = {
         ok: true,
         detail: `共 ${all.length} 个任务，${pending.length} 个未领，${claimable.length} 个可领` +
           (detailList === '' ? '' : `｜未领：${detailList}`),
+        tasksSnapshot: all.map((t) => ({
+          taskCode: t.taskCode,
+          claimed: t.claimed,
+          claimable: t.claimable,
+          locked: t.locked === true,
+          acceptStatus: t.acceptStatus,
+        })),
       }
     } catch (error) {
       return { ok: false, detail: describeError(error, '任务列表拉取') }

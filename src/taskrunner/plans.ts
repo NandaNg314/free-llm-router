@@ -14,7 +14,7 @@
  * **回滚进度**的下限，调小会让任务白跑。
  */
 
-import { GAP, type TaskStep } from './steps.js'
+import { GAP, type TaskSnapshotItem, type TaskStep } from './steps.js'
 import { NEEDS_REAL_CHAT } from './actions.js'
 
 /**
@@ -209,4 +209,82 @@ export function planByName(
 /** 导出零消耗动作表（供面板展示与单测核对）。 */
 export function zeroCostActions(): ReadonlyArray<{ code: string; action: string }> {
   return ZERO_COST_ACTIONS
+}
+
+/** 成长任务码集合（受上游任务列表控制；不包含每日签到与旅行/盲盒/连登/抽奖等独立日常活动）。 */
+export const GROWTH_TASK_CODES: ReadonlySet<string> = new Set([
+  ...ZERO_COST_ACTIONS.map((a) => a.code),
+  ...REAL_CHAT_ACTIONS.map((a) => a.code),
+])
+
+/**
+ * 根据 `listTasks` 返回的真实上游任务快照动态剪枝后续队列（纯函数）。
+ *
+ * 规则：
+ * 1. 核心日常步骤（`checkin` / `makeup` / `buddy_box` / `travel` / `redeem_streak` / `lottery` /
+ *    `balance` / `web_daily_chat`）**永远保留**，绝不误剪；
+ * 2. 若没有任何 `not_accepted` 的未领未锁任务，剪掉紧跟的 `acceptPending`（省 1 次重复查列表）；
+ * 3. 属于 `GROWTH_TASK_CODES` 的成长任务步骤：
+ *    - 未在快照中出现（活动已下线或未对该号下发）或已领取（`claimed`）→ 动作与 `verifyAndClaim` 全部移除；
+ *    - 已锁定（`locked`）→ 除非是 `Sequential_Tasks_2` 且前置 `Sequential_Tasks_1` 待完成，否则全部移除；
+ *    - 已达标未领奖（`claimable`）→ 移除重复上报动作，仅保留 `verifyAndClaim` 直接领奖；
+ *    - 待完成 → 动作与 `verifyAndClaim` 全部保留。
+ */
+export function pruneQueueByTaskSnapshot(
+  queue: readonly TaskStep[],
+  snapshot: readonly TaskSnapshotItem[],
+): { queue: TaskStep[]; skippedSteps: number; skippedTasks: number } {
+  const byCode = new Map<string, TaskSnapshotItem>()
+  for (const item of snapshot) {
+    byCode.set(item.taskCode, item)
+  }
+
+  const hasNeedAccept = snapshot.some(
+    (t) => !t.claimed && !t.locked && t.acceptStatus === 'not_accepted',
+  )
+  const seq1 = byCode.get('Sequential_Tasks_1')
+  const seq1Pending = seq1 !== undefined && !seq1.claimed && !seq1.locked
+
+  const kept: TaskStep[] = []
+  const skippedTaskCodes = new Set<string>()
+  let skippedSteps = 0
+
+  for (const step of queue) {
+    if (step.action === 'acceptPending' && !hasNeedAccept) {
+      skippedSteps += 1
+      continue
+    }
+
+    if (!GROWTH_TASK_CODES.has(step.code)) {
+      kept.push(step)
+      continue
+    }
+
+    const task = byCode.get(step.code)
+    if (task === undefined || task.claimed) {
+      skippedSteps += 1
+      skippedTaskCodes.add(step.code)
+      continue
+    }
+
+    if (task.locked) {
+      if (step.code === 'Sequential_Tasks_2' && seq1Pending) {
+        kept.push(step)
+      } else {
+        skippedSteps += 1
+        skippedTaskCodes.add(step.code)
+      }
+      continue
+    }
+
+    if (task.claimable && step.action !== 'verifyAndClaim') {
+      // 进度已达标，跳过重复上报/真实对话，只留 verifyAndClaim 领奖
+      skippedSteps += 1
+      continue
+    }
+
+    kept.push(step)
+  }
+
+  return { queue: kept, skippedSteps, skippedTasks: skippedTaskCodes.size }
 }

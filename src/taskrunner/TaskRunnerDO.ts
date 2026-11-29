@@ -35,6 +35,7 @@ import { DurableObject } from 'cloudflare:workers'
 import type { Env } from '../env.js'
 import { migrate, readProgress, writeProgress } from '../store/db.js'
 import { executeAction, type ActionContext, type ActionResult } from './actions.js'
+import { pruneQueueByTaskSnapshot } from './plans.js'
 import { GAP, needsCredentialFetch, effectiveAccessToken, type RunContext, type RunState, type TaskStep } from './steps.js'
 
 /** 「多久没动过」即判上次运行已被打断（见 `start()` 里的说明）。 */
@@ -244,7 +245,19 @@ export class TaskRunnerDO extends DurableObject<Env> {
 
     // 该步完成：出队并记录
     state.queue.shift()
-    state.done.push({ code: step.code, action: step.action, ok: result.ok, detail: result.detail })
+
+    // 若本步是 `listTasks` 且拉取成功，立即按上游真实下发列表剪枝后续队列：
+    // 老号未下发/已领完的一次性成长任务与已下线活动 0 请求跳过，核心日常动作（签到/旅行/盲盒/连登/抽奖）不受影响。
+    let stepDetail = result.detail
+    if (step.action === 'listTasks' && result.ok && result.tasksSnapshot !== undefined && state.queue.length > 0) {
+      const pruned = pruneQueueByTaskSnapshot(state.queue, result.tasksSnapshot)
+      state.queue = pruned.queue
+      if (pruned.skippedSteps > 0) {
+        stepDetail += `｜已跳过 ${pruned.skippedSteps} 步未下发/已领任务`
+      }
+    }
+
+    state.done.push({ code: step.code, action: step.action, ok: result.ok, detail: stepDetail })
     state.updatedAt = now
     if (!result.ok) state.lastError = result.detail
     if (state.queue.length === 0) {

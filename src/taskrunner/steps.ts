@@ -28,6 +28,20 @@ export interface TaskStep {
   delayMs: number
 }
 
+/**
+ * `listTasks` 拉回的单条任务精简快照。
+ *
+ * 用于在 `growth` 计划开头的 `listTasks` 之后动态剪枝后续队列：
+ * 上游未下发、已领取或未解锁的成长任务直接 0 请求跳过，避免老号每天白跑几十步无效埋点与真实对话。
+ */
+export interface TaskSnapshotItem {
+  taskCode: string
+  claimed: boolean
+  claimable: boolean
+  locked: boolean
+  acceptStatus: string
+}
+
 /** 一次任务运行的持久化状态。 */
 export interface RunState {
   uid: string
