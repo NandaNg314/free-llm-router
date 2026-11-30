@@ -289,8 +289,10 @@ export async function refreshCredential(input: {
   const code = res.envelope?.code
   const msg = res.envelope?.msg ?? ''
 
-  // 终态：refresh token 本身失效 → 停止重试
+  // 终态：refresh token 本身失效或被吊销（invalid_grant / revoked）→ 停止重试
+  const isRevoked = /invalid_grant|revoked|refresh_token_expired/i.test(`${msg} ${res.raw}`)
   const isTerminal =
+    isRevoked ||
     res.httpStatus === 401 ||
     res.httpStatus === 403 ||
     code === 401 ||
@@ -302,7 +304,9 @@ export async function refreshCredential(input: {
       kind: 'auth_error',
       httpStatus: res.httpStatus,
       code: typeof code === 'number' ? code : undefined,
-      message: `refreshToken 已失效，需要重新登录：${msg || res.raw.slice(0, 120)}`,
+      message: isRevoked
+        ? `refresh_revoked: refreshToken 已被吊销（常见原因：多端并发刷新或异地重新登录），账号已标记为不可续期，请重新登录：${msg || res.raw.slice(0, 120)}`
+        : `refreshToken 已失效，需要重新登录：${msg || res.raw.slice(0, 120)}`,
       detail: res.raw.slice(0, 400),
     })
   }
@@ -349,4 +353,18 @@ export const REFRESH_SKEW_MS = 10 * 60 * 1000
 export function needsRefresh(expiresAt: number, now: number): boolean {
   if (expiresAt <= 0) return true
   return expiresAt - now <= REFRESH_SKEW_MS
+}
+
+/**
+ * 判断续期错误是否属于明确的 refresh token 吊销/不可续期终态（`invalid_grant` / `revoked`）。
+ * 命中后后台保活应持久化标记 `nonRenewable` 并停止每小时无效重试。
+ */
+export function isRefreshRevokedError(error: unknown): boolean {
+  const text =
+    error instanceof Error
+      ? `${error.message} ${String((error as { detail?: unknown }).detail ?? '')}`
+      : String(error ?? '')
+  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refreshToken 已失效/i.test(
+    text,
+  )
 }

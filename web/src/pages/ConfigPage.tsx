@@ -553,13 +553,48 @@ const STRATEGIES: { value: Strategy; title: string; desc: string }[] = [
   { value: 'random', title: '随机', desc: '每次随机挑一个可用账号' },
 ]
 
+function formatFallbackMap(map?: Record<string, string[]>): string {
+  if (!map) return ''
+  return Object.entries(map)
+    .filter(([, targets]) => Array.isArray(targets) && targets.length > 0)
+    .map(([src, targets]) => `${src} -> ${targets.join(', ')}`)
+    .join('\n')
+}
+
+function parseFallbackMap(text: string): Record<string, string[]> {
+  const out: Record<string, string[]> = {}
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const sep = line.includes('->') ? '->' : line.includes('=>') ? '=>' : line.includes(':') ? ':' : ''
+    if (!sep) continue
+    const idx = line.indexOf(sep)
+    const src = line.slice(0, idx).trim()
+    const rhs = line.slice(idx + sep.length).trim()
+    const targets = rhs
+      .split(/[,，]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (src && targets.length > 0) out[src] = targets
+  }
+  return out
+}
+
 function RoutingCard() {
   const q = useRoutingConfig()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
+  const [fallbackText, setFallbackText] = useState('')
   useEffect(() => {
-    if (q.data) setForm(q.data)
+    if (q.data) {
+      setForm(q.data)
+      setFallbackText(formatFallbackMap(q.data.modelFallbackMap))
+    }
   }, [q.data])
+
+  const parsedFallbackMap = useMemo(() => parseFallbackMap(fallbackText), [fallbackText])
+  const fallbackMapDirty =
+    !!q.data && JSON.stringify(parsedFallbackMap) !== JSON.stringify(q.data.modelFallbackMap ?? {})
 
   const dirty =
     !!form &&
@@ -567,7 +602,9 @@ function RoutingCard() {
     (form.strategy !== q.data.strategy ||
       form.maxRetries !== q.data.maxRetries ||
       form.softCooldownSeconds !== q.data.softCooldownSeconds ||
-      Boolean(form.autoContinuation) !== Boolean(q.data.autoContinuation))
+      Boolean(form.autoContinuation) !== Boolean(q.data.autoContinuation) ||
+      Boolean(form.modelFallbackEnabled) !== Boolean(q.data.modelFallbackEnabled) ||
+      fallbackMapDirty)
 
   const set = <K extends keyof RoutingConfig>(k: K, v: RoutingConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
   const retriesOk = !!form && Number.isInteger(form.maxRetries) && form.maxRetries >= 0 && form.maxRetries <= 10
@@ -578,12 +615,21 @@ function RoutingCard() {
       <Head
         icon={<Route strokeWidth={1.75} />}
         title="路由与选号策略"
-        desc="网关怎么在可用账号之间挑选、失败后重试几次，以及长输出截断自动续写。"
+        desc="网关怎么在可用账号之间挑选、失败后重试几次，以及长输出截断自动续写与模型 6004 降级链。"
         action={
           form && (
             <>
               {dirty && (
-                <Button variant="ghost" size="sm" onClick={() => q.data && setForm(q.data)}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    if (q.data) {
+                      setForm(q.data)
+                      setFallbackText(formatFallbackMap(q.data.modelFallbackMap))
+                    }
+                  }}
+                >
                   还原
                 </Button>
               )}
@@ -596,6 +642,8 @@ function RoutingCard() {
                     maxRetries: form.maxRetries,
                     softCooldownSeconds: form.softCooldownSeconds,
                     autoContinuation: form.autoContinuation === true,
+                    modelFallbackEnabled: form.modelFallbackEnabled === true,
+                    modelFallbackMap: parsedFallbackMap,
                   })
                 }
               >
@@ -663,6 +711,28 @@ function RoutingCard() {
               checked={form.autoContinuation === true}
               onChange={(v) => set('autoContinuation', v)}
             />
+            <ToggleRow
+              title="模型 6004 逐级降级链"
+              desc="当目标模型撞 6004/14003 限流或整池该模型冷却时，按下方映射自动回退至备选模型（单次最多 3 跳，受子 Key 白名单约束，默认关闭）。"
+              checked={form.modelFallbackEnabled === true}
+              onChange={(v) => set('modelFallbackEnabled', v)}
+            />
+            {form.modelFallbackEnabled === true && (
+              <div className="space-y-1.5 p-3.5">
+                <label className="text-[12.5px] font-medium">降级映射规则（每行一条：源模型 -&gt; 备选1, 备选2）</label>
+                <textarea
+                  value={fallbackText}
+                  onChange={(e) => setFallbackText(e.target.value)}
+                  rows={3}
+                  placeholder={'glm-5.4 -> deepseek-v4.1-flash, glm-5.3-flash\nkimi-k3 -> deepseek-v4.1-flash'}
+                  aria-label="模型 6004 降级映射规则"
+                  className="bg-background focus:ring-ring w-full rounded-lg border px-3 py-2 font-mono text-xs leading-relaxed outline-none focus:ring-2"
+                />
+                <div className="text-muted-foreground text-[11.5px]">
+                  支持裸名或带前缀名；自动过滤 auto/deep-model 等别名并防成环。
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

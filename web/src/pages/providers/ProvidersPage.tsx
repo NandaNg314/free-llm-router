@@ -790,13 +790,27 @@ export function AccountsTable({
                   </TD>
                 )}
                 <TD className="whitespace-nowrap md:px-2">
-                  <Badge
-                    tone={meta.tone}
-                    dot
-                    title={s === 'credit_exhausted' ? '额度耗尽（次日 04:00 恢复）' : hint || undefined}
-                  >
-                    {meta.label}
-                  </Badge>
+                  <div className="flex flex-wrap items-center gap-1">
+                    <Badge
+                      tone={meta.tone}
+                      dot
+                      title={s === 'credit_exhausted' ? '额度耗尽（次日 04:00 恢复）' : hint || undefined}
+                    >
+                      {meta.label}
+                    </Badge>
+                    {(a.nonRenewable || a.refreshRevoked) && (
+                      <Badge
+                        tone="danger"
+                        title={
+                          a.refreshRevoked
+                            ? 'refreshToken 已被吊销（通常由多端并发刷新或异地登录引起），后台保活已跳过，请重新登录'
+                            : '当前凭据不可自动续期，请重新登录'
+                        }
+                      >
+                        不可续期
+                      </Badge>
+                    )}
+                  </div>
                   {(() => {
                     const now = Date.now()
                     const active = (a.modelCooldowns ?? []).filter((m) => m.until > now)

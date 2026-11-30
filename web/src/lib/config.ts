@@ -16,6 +16,8 @@ export interface RoutingConfig {
   autoRefreshCredential: boolean
   autoContinuation?: boolean
   cnTaskJitter?: boolean
+  modelFallbackEnabled?: boolean
+  modelFallbackMap?: Record<string, string[]>
 }
 
 export interface UnifiedModelRule {

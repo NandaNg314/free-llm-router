@@ -301,6 +301,10 @@ export interface AccountState {
   needsRelogin?: boolean
   /** 待重新登录的具体原因说明（仅在 `needsRelogin === true` 时携带）。 */
   reloginReason?: string
+  /** 明确不可自动续期（refresh token 已被吊销/失效，后台保活应跳过）。 */
+  nonRenewable?: boolean
+  /** refresh token 明确遭遇 `invalid_grant` / `revoked`（多端并发刷新或异地重登导致）。 */
+  refreshRevoked?: boolean
 }
 
 /**
@@ -501,6 +505,8 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     ...(o.needsRelogin === true && typeof o.reloginReason === 'string' && o.reloginReason.trim() !== ''
       ? { reloginReason: o.reloginReason.trim() }
       : {}),
+    ...(o.nonRenewable === true ? { nonRenewable: true } : {}),
+    ...(o.refreshRevoked === true ? { refreshRevoked: true } : {}),
   }
 }
 

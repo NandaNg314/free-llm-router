@@ -41,6 +41,11 @@ export interface Account {
   /** 凭据失效需重新登录（区别于手动停用 disabled；重登或导入凭据后自动清零）。 */
   needsRelogin?: boolean
   reloginReason?: string
+  /** refresh token 明确被吊销/不可续期（后台保活跳过，需重新登录）。 */
+  nonRenewable?: boolean
+  refreshRevoked?: boolean
+  /** accessToken 距离过期的剩余秒数（未提供过期时间时省略）。 */
+  accessTokenLeftSeconds?: number
   isPaid?: boolean
   modelCooldowns: { model: string; until: number }[]
 }

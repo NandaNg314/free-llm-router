@@ -34,6 +34,7 @@ import {
   sanitizeUnifiedModelsConfig,
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
+import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
 import { appendBalanceSample, detectBurnRate } from './burn-rate.js'
 import {
   type AccountState,
@@ -524,6 +525,13 @@ export interface RoutingConfig {
    * 国内版每日福利随机错峰窗口开关（默认 `false` 保持 `09:00` / `21:00`；开启后在 `08:00–10:00` 按账号确定性打散）。
    */
   cnTaskJitter?: boolean
+  /**
+   * 模型 `6004 / 14003` 逐级降级链开关（默认 `false`）。
+   * 开启后当目标模型撞限流或整池该模型冷却时，按 `modelFallbackMap` 自动回退（最多 3 跳，受子 Key 白名单约束）。
+   */
+  modelFallbackEnabled?: boolean
+  /** 模型降级映射表：`{ "glm-5.4": ["deepseek-v4.1-flash", "glm-5.3-flash"] }`。 */
+  modelFallbackMap?: Record<string, string[]>
 }
 
 /** 持久化在 DO 存储中的数据面 CORS 白名单配置（多 isolate 共享、重启不丢）。 */
@@ -1249,6 +1257,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       autoTaskCron: raw?.autoTaskCron !== false,
       autoRefreshCredential: raw?.autoRefreshCredential !== false,
       cnTaskJitter: raw?.cnTaskJitter === true,
+      modelFallbackEnabled: raw?.modelFallbackEnabled === true,
+      modelFallbackMap: sanitizeModelFallbackMap(raw?.modelFallbackMap),
       ...(typeof raw?.autoContinuation === 'boolean' ? { autoContinuation: raw.autoContinuation } : {}),
     }
     this.cachedRoutingConfig = config
@@ -1273,6 +1283,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       autoTaskCron: typeof input.autoTaskCron === 'boolean' ? input.autoTaskCron : cur.autoTaskCron,
       autoRefreshCredential: typeof input.autoRefreshCredential === 'boolean' ? input.autoRefreshCredential : cur.autoRefreshCredential,
       cnTaskJitter: typeof input.cnTaskJitter === 'boolean' ? input.cnTaskJitter : (cur.cnTaskJitter === true),
+      modelFallbackEnabled: typeof input.modelFallbackEnabled === 'boolean' ? input.modelFallbackEnabled : (cur.modelFallbackEnabled === true),
+      modelFallbackMap: input.modelFallbackMap !== undefined ? sanitizeModelFallbackMap(input.modelFallbackMap) : (cur.modelFallbackMap ?? {}),
       ...(typeof nextAutoCont === 'boolean' ? { autoContinuation: nextAutoCont } : {}),
     }
     await this.ctx.storage.put('systemRoutingConfig', next)
@@ -2249,6 +2261,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.sessionDeadFails = 0
       delete state.needsRelogin
       delete state.reloginReason
+      delete state.nonRenewable
+      delete state.refreshRevoked
       state.authFailStreak = 0
     }
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
@@ -2258,15 +2272,22 @@ export class AccountPoolDO extends DurableObject<Env> {
   /**
    * 标记账号需要重新登录（`needsRelogin = true`），区别于手动停用 `disabled`（对标 `v2.2.4` PR #34/#36）。
    *
-   * 仅设置 `needsRelogin` 与 `reloginReason`，**绝不置 `disabled = true`**；
+   * 仅设置 `needsRelogin` 与 `reloginReason`（及可选的 `nonRenewable`/`refreshRevoked`），**绝不置 `disabled = true`**；
    * 后续一旦凭据刷新成功（`putCredential`）或重登导入（`revive`），将自动清零恢复派发。
    */
-  async markNeedsRelogin(uid: string, reason: string, now = Date.now()): Promise<boolean> {
+  async markNeedsRelogin(
+    uid: string,
+    reason: string,
+    now = Date.now(),
+    opts?: { nonRenewable?: boolean; refreshRevoked?: boolean },
+  ): Promise<boolean> {
     const state = this.readState(uid)
     if (state === undefined) return false
     const cleanReason = reason.trim() || '凭据已过期，请重新登录'
     state.needsRelogin = true
     state.reloginReason = cleanReason
+    if (opts?.nonRenewable === true) state.nonRenewable = true
+    if (opts?.refreshRevoked === true) state.refreshRevoked = true
     if (!state.disabled) {
       state.reason = cleanReason
     }
@@ -2281,12 +2302,20 @@ export class AccountPoolDO extends DurableObject<Env> {
   async clearNeedsRelogin(uid: string, now = Date.now()): Promise<boolean> {
     const state = this.readState(uid)
     if (state === undefined) return false
-    if (state.needsRelogin !== true && state.reloginReason === undefined && state.authFailStreak === 0) {
+    if (
+      state.needsRelogin !== true &&
+      state.reloginReason === undefined &&
+      state.nonRenewable !== true &&
+      state.refreshRevoked !== true &&
+      state.authFailStreak === 0
+    ) {
       return false
     }
     const prevReloginReason = state.reloginReason ?? ''
     delete state.needsRelogin
     delete state.reloginReason
+    delete state.nonRenewable
+    delete state.refreshRevoked
     state.authFailStreak = 0
     if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
       state.reason = ''
@@ -2359,11 +2388,19 @@ export class AccountPoolDO extends DurableObject<Env> {
         state.isPaid = inferredPaid
         stateChanged = true
       }
-      // 凭据刷新成功或重新登录导入新凭据时，自动清除 needsRelogin 与鉴权连败计数（绝不解除手动 disabled！）
-      if (state.needsRelogin === true || state.reloginReason !== undefined || state.authFailStreak !== 0) {
+      // 凭据刷新成功或重新登录导入新凭据时，自动清除 needsRelogin / nonRenewable / refreshRevoked 与鉴权连败计数（绝不解除手动 disabled！）
+      if (
+        state.needsRelogin === true ||
+        state.reloginReason !== undefined ||
+        state.nonRenewable === true ||
+        state.refreshRevoked === true ||
+        state.authFailStreak !== 0
+      ) {
         const prevReloginReason = state.reloginReason ?? ''
         delete state.needsRelogin
         delete state.reloginReason
+        delete state.nonRenewable
+        delete state.refreshRevoked
         state.authFailStreak = 0
         if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
           state.reason = ''

@@ -61,6 +61,16 @@ import {
   describeZeroOutputHit,
   screenZeroOutputStream,
 } from './zero-output.js'
+import {
+  applyRescueStage,
+  computeRescueFingerprint,
+  getCachedRescueStage,
+  hasRescueCacheEntries,
+  invalidateRescueCache,
+  nextRescueStages,
+  setCachedRescueStage,
+  type RescueStage,
+} from './rescue.js'
 import { DEFAULT_PROVIDER, findProvider, providerIds } from '../providers/index.js'
 import { bindBuddy } from '../providers/buddy.js'
 // ⚠️ 裸名别名（官方拼写 → 聚合规范名）—— 与 canonical-models 共用同一张表，
@@ -438,6 +448,66 @@ const CHANNEL_BLOCK_RE = new RegExp(
 export const CHANNEL_BLOCKED_HINT =
   '（上游渠道校验拦截：与账号无关，多由客户端系统提示里的固定身份句或特征串触发；' +
   '网关已内置常见客户端的清洗，若仍复现请提供触发的系统提示首句）'
+
+/**
+ * `11-128`（`channel_blocked`）三阶渐进内容抢救执行器（独立预算，不换号、不罚账号）。
+ *
+ * 仅在 `upstreamBody` 为 JSON 对象时启用：按 `split_system → strip_system → neutral_minimal`
+ * 依次脱敏重试，某阶首帧确认成功后写入 30 分钟 LRU 缓存，后续同类请求直接命中。
+ */
+async function attemptChannelBlockedRescue(params: {
+  upstreamBody: unknown
+  realm: string
+  model: string
+  appliedStage?: RescueStage
+  fingerprint: string
+  sendFetch: (body: string) => Promise<Response>
+  signal: AbortSignal
+}): Promise<{ stage: RescueStage; stream: ReadableStream<Uint8Array> } | undefined> {
+  const { upstreamBody, realm, model, appliedStage, sendFetch, signal } = params
+  if (upstreamBody === null || typeof upstreamBody !== 'object' || Array.isArray(upstreamBody)) {
+    return undefined
+  }
+  const bodyObj = upstreamBody as Record<string, unknown>
+  const fp = params.fingerprint !== '' ? params.fingerprint : computeRescueFingerprint(realm, model, bodyObj)
+  if (appliedStage !== undefined) {
+    // 命中缓存阶段仍被 11-128 拦：立即失效缓存，向更重阶段推进
+    invalidateRescueCache(fp)
+  }
+  const stages = nextRescueStages(appliedStage)
+  for (const stage of stages) {
+    if (signal.aborted) return undefined
+    let serialized: string
+    try {
+      const rescuedObj = applyRescueStage(bodyObj, stage)
+      serialized = sanitizeChatBody(prepareChatBody(rescuedObj).body)
+    } catch {
+      continue
+    }
+    let res: Response
+    try {
+      res = await sendFetch(serialized)
+    } catch {
+      return undefined
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '')
+      if (classify(res.status, errText).kind === 'channel_blocked') continue
+      return undefined
+    }
+    if (res.body === null) return undefined
+    const peeked = await peekStreamForError(res.body)
+    if (peeked.error !== undefined) {
+      const errText = peeked.cleanJson ?? peeked.rawText ?? peeked.error
+      if (classify(200, errText).kind === 'channel_blocked') continue
+      return undefined
+    }
+    setCachedRescueStage(fp, stage)
+    console.log(`[rescue:11-128] 抢救成功 stage=${stage} realm=${realm} model=${model}`)
+    return { stage, stream: peeked.stream }
+  }
+  return undefined
+}
 
 /**
  * 流内（首帧之后）错误的惩罚维度。
@@ -1431,6 +1501,26 @@ export async function handleChatCompletions(
   // ⚠️ `tried` 必须**跨重试保留**，否则会在两个账号之间无限来回
   // （Go 侧 account-pool.ts:905-914 记录过这个缺陷）。
   const tried: string[] = []
+  // `11-128` 抢救缓存预查：缓存为空时不计算指纹哈希（热路径零开销）。
+  let rescueFingerprint = ''
+  let appliedRescueStage: RescueStage | undefined
+  if (
+    hasRescueCacheEntries() &&
+    upstreamBody !== null &&
+    typeof upstreamBody === 'object' &&
+    !Array.isArray(upstreamBody)
+  ) {
+    rescueFingerprint = computeRescueFingerprint(realm, model, upstreamBody as Record<string, unknown>)
+    const cached = getCachedRescueStage(rescueFingerprint)
+    if (cached !== undefined) {
+      try {
+        prepared = sanitizeChatBody(
+          prepareChatBody(applyRescueStage(upstreamBody as Record<string, unknown>, cached)).body,
+        )
+        appliedRescueStage = cached
+      } catch {}
+    }
+  }
   /**
    * 已经应用到当前 `prepared` / `effectivePrepared` 上的上下文上限（0 = 未裁剪）。
    *
@@ -1767,6 +1857,30 @@ export async function handleChatCompletions(
     const sessionId = await deriveDeviceId(candidate.uid, 'session')
     const conversationRequestId = crypto.randomUUID().replaceAll('-', '')
 
+    const sendBuddyFetch = (bodyStr: string): Promise<Response> =>
+      fetch(`${bases.chat}/v2/chat/completions`, {
+        method: 'POST',
+        // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
+        // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
+        headers: referenceChatHeaders({
+          uid: candidate.uid,
+          accessToken: candidate.credential.accessToken,
+          variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
+          // ⚠️ 会话/轮级 id 必须传进来：国际服强校验会话头族（缺了就 11-128），
+          // 且**同一会话必须复用同一个 id**（每请求现生成等于伪造上千个一次性会话）。
+          // 两者都在重试循环**第 0 轮**算一次（见函数开头的说明）。
+          conversationId,
+          turnRequestId,
+          // ⚠️ 与 `/v3/config` 同源（同一账号 ⇒ 同一台设备），见上面的说明。
+          machineId,
+          sessionId,
+          // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
+          sessionTrace: acctSafety.sessionTrace,
+        }),
+        body: bodyStr,
+        signal: request.signal,
+      })
+
     let upstream: Response
     try {
       /**
@@ -1788,28 +1902,7 @@ export async function handleChatCompletions(
         // ⚠️ 按账号的限速/抖动参数（用户要求每个账号不同设置）。
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs },
       )
-      upstream = await fetch(`${bases.chat}/v2/chat/completions`, {
-        method: 'POST',
-        // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
-        // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
-        headers: referenceChatHeaders({
-          uid: candidate.uid,
-          accessToken: candidate.credential.accessToken,
-          variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
-          // ⚠️ 会话/轮级 id 必须传进来：国际服强校验会话头族（缺了就 11-128），
-          // 且**同一会话必须复用同一个 id**（每请求现生成等于伪造上千个一次性会话）。
-          // 两者都在重试循环**第 0 轮**算一次（见函数开头的说明）。
-          conversationId,
-          turnRequestId,
-          // ⚠️ 与 `/v3/config` 同源（同一账号 ⇒ 同一台设备），见上面的说明。
-          machineId,
-          sessionId,
-          // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
-          sessionTrace: acctSafety.sessionTrace,
-        }),
-        body: effectivePrepared,
-        signal: request.signal,
-      })
+      upstream = await sendBuddyFetch(effectivePrepared)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const { punish } = mapErrorToPunishment('network')
@@ -1818,6 +1911,8 @@ export async function handleChatCompletions(
       lastError = { status: 502, message, kind: 'network' }
       continue // 换号重试
     }
+
+    let readyStream: ReadableStream<Uint8Array> | undefined
 
     // ③ 上游错误：分类 → 记账 → 决定是否换号
     if (!upstream.ok) {
@@ -1943,94 +2038,100 @@ export async function handleChatCompletions(
       // `mapErrorToPunishment('channel_blocked').rotate` 已经是 false，
       // 但显式 break 能说清原因：11-128 判的是**我方请求指纹**，
       // 与账号无关 ⇒ 换号只会把同一份指纹再打 4 次，既浪费时间又刷风控。
-      if (kind === 'channel_blocked') break
-      if (!mapped.rotate) break // 不该换号（参数错/WAF/网络已单独处理）
-      continue // 换号重试
+      if (kind === 'channel_blocked') {
+        const rescued = await attemptChannelBlockedRescue({
+          upstreamBody, realm, model, appliedStage: appliedRescueStage, fingerprint: rescueFingerprint, sendFetch: sendBuddyFetch, signal: request.signal,
+        })
+        if (rescued !== undefined) {
+          readyStream = rescued.stream
+          appliedRescueStage = rescued.stage
+        } else {
+          break
+        }
+      } else if (!mapped.rotate) {
+        break // 不该换号（参数错/WAF/网络已单独处理）
+      } else {
+        continue // 换号重试
+      }
     }
 
     // ④ 成功：按上游流**逐帧透传**，同时判断是否需要记账
-    if (upstream.body === null) {
-      clearSessionBinding(pool, sessionKey, ctx)
-      lastError = { status: 502, message: '上游返回空 body', kind: 'unknown' }
-      continue
-    }
-
-    // 预检首块数据：上游若以 HTTP 200 返回 6004 限流或错误帧，立即拦截并换号重试
-    const peeked = await peekStreamForError(upstream.body)
-    if (peeked.error !== undefined) {
-      const errText = peeked.cleanJson ?? peeked.rawText ?? peeked.error
-      const { kind, msg } = classify(200, errText)
-      const mapped = mapErrorToPunishment(kind)
-      const { dimension, resetAt } = refineModelScoped(kind, errText)
-      /**
-       * 🔴 **流内错误诊断**（`UPSTREAM_DEBUG=1` 开启）。
-       *
-       * ⚠️ 此前诊断开关只覆盖 `!upstream.ok`（非 2xx）分支，而**这条路径是
-       * HTTP 200 但流里藏错误帧** —— qoder / codearts 等上游都用这种形态。
-       * 结果：用户报「误判进冷却」时，日志里**一条记录都没有**，只能猜。
-       *
-       * 这条日志记录「真实的分类结果」——它是判断「我们是否误判」的**唯一依据**：
-       * 若 kind 是 rate_limited 但上游原文其实是别的，就是误判。
-       */
-      if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.UPSTREAM_DEBUG === '1') {
-        console.warn(
-          `[stream-error] model=${model} kind=${kind} dim=${dimension} punish=${mapped.punish} ` +
-            `resetAt=${resetAt ?? '-'} text=${errText.slice(0, 300)}`,
-        )
+    if (readyStream === undefined) {
+      if (upstream.body === null) {
+        clearSessionBinding(pool, sessionKey, ctx)
+        lastError = { status: 502, message: '上游返回空 body', kind: 'unknown' }
+        continue
       }
 
-      if (mapped.punish && !isUpstreamQueueBusy(errText)) {
-        const cause = modelCauseFor(kind)
-        const punishKind =
-          kind === 'rate_limited' ? dimension : mapped.dimension === 'model' ? 'model' : mapped.dimension
-        // ⚠️ 与 buddy 路径同一套纪律：累加型维度 + 单账号池的 soft 都延迟记账，
-        // 只有「换号后成功」才落账；全失败则丢弃（见上方 blame 的说明）。
-        // ⚠️ `resetAt` 同样要带进收件箱（见 `BlameEntry`）：下面立即结算那条传了它。
-        if (punishKind === 'breaker' || punishKind === 'degrade' || (punishKind === 'soft' && deferSoft())) {
-          blame.push({
-            uid: candidate.uid,
-            kind: punishKind,
-            reason: `${kind}: ${msg}`.slice(0, 200),
-            ...(resetAt !== undefined ? { resetAt } : {}),
-          })
-        } else {
-          await pool
-            .applyFailure({
+      // 预检首块数据：上游若以 HTTP 200 返回 6004 限流或错误帧，立即拦截并换号重试
+      const peeked = await peekStreamForError(upstream.body)
+      if (peeked.error !== undefined) {
+        const errText = peeked.cleanJson ?? peeked.rawText ?? peeked.error
+        const { kind, msg } = classify(200, errText)
+        const mapped = mapErrorToPunishment(kind)
+        const { dimension, resetAt } = refineModelScoped(kind, errText)
+        if ((globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.UPSTREAM_DEBUG === '1') {
+          console.warn(
+            `[stream-error] model=${model} kind=${kind} dim=${dimension} punish=${mapped.punish} ` +
+              `resetAt=${resetAt ?? '-'} text=${errText.slice(0, 300)}`,
+          )
+        }
+
+        if (mapped.punish && !isUpstreamQueueBusy(errText)) {
+          const cause = modelCauseFor(kind)
+          const punishKind =
+            kind === 'rate_limited' ? dimension : mapped.dimension === 'model' ? 'model' : mapped.dimension
+          if (punishKind === 'breaker' || punishKind === 'degrade' || (punishKind === 'soft' && deferSoft())) {
+            blame.push({
               uid: candidate.uid,
               kind: punishKind,
-              now: Date.now(),
-              ...(model !== '' ? { model } : {}),
+              reason: `${kind}: ${msg}`.slice(0, 200),
               ...(resetAt !== undefined ? { resetAt } : {}),
-              ...(msg !== '' ? { reason: `${kind}: ${msg}`.slice(0, 200) } : {}),
-              ...(cause !== undefined ? { modelCause: cause } : {}),
             })
-            .catch(logPoolError('applyFailure'))
+          } else {
+            await pool
+              .applyFailure({
+                uid: candidate.uid,
+                kind: punishKind,
+                now: Date.now(),
+                ...(model !== '' ? { model } : {}),
+                ...(resetAt !== undefined ? { resetAt } : {}),
+                ...(msg !== '' ? { reason: `${kind}: ${msg}`.slice(0, 200) } : {}),
+                ...(cause !== undefined ? { modelCause: cause } : {}),
+              })
+              .catch(logPoolError('applyFailure'))
+          }
         }
+
+        clearSessionBinding(pool, sessionKey, ctx)
+
+        const streamBusyHint = kind === 'rate_limited' ? upstreamBusyHint(errText) : undefined
+        lastError = {
+          status: clientStatusFor(200, kind),
+          message:
+            `${kind}: ${msg || errText.slice(0, 160)}${kind === 'channel_blocked' ? CHANNEL_BLOCKED_HINT : ''}`
+            + (streamBusyHint !== undefined && !(msg || '').includes(streamBusyHint) ? ` (${streamBusyHint})` : ''),
+          kind,
+        }
+
+        if (kind === 'channel_blocked') {
+          const rescued = await attemptChannelBlockedRescue({
+            upstreamBody, realm, model, appliedStage: appliedRescueStage, fingerprint: rescueFingerprint, sendFetch: sendBuddyFetch, signal: request.signal,
+          })
+          if (rescued !== undefined) {
+            readyStream = rescued.stream
+            appliedRescueStage = rescued.stage
+          } else {
+            break
+          }
+        } else if (mapped.rotate) {
+          continue // 换号重试！
+        } else {
+          break
+        }
+      } else {
+        readyStream = peeked.stream
       }
-
-      clearSessionBinding(pool, sessionKey, ctx)
-
-      const streamBusyHint = kind === 'rate_limited' ? upstreamBusyHint(errText) : undefined
-      lastError = {
-        status: clientStatusFor(200, kind),
-        message:
-          `${kind}: ${msg || errText.slice(0, 160)}${kind === 'channel_blocked' ? CHANNEL_BLOCKED_HINT : ''}`
-          + (streamBusyHint !== undefined && !(msg || '').includes(streamBusyHint) ? ` (${streamBusyHint})` : ''),
-        kind,
-      }
-
-      // ⚠️ 渠道校验失败必须立刻停止轮换，**不能**落到下面的 `mapped.rotate` 再换号。
-      //
-      // 11-128 判的是**我方请求指纹**（头部身份 + 会话头族），与账号无关：
-      // 实测 5 个国际版账号用同一套头发出去，全部回 11-128。
-      // 换号只是把同一份指纹再打 N 次 —— 既拖长客户端等待（每次都等首帧超时），
-      // 又白白给上游刷失败次数、抬高风控权重。
-      //
-      // 与 HTTP 非 2xx 分支同口径：那一路已经显式 break，两条路径必须一致，
-      // 否则「上游用 400 报」和「上游用 SSE 帧报」会表现不同（同一个 bug 只修一半）。
-      if (kind === 'channel_blocked') break
-      if (mapped.rotate) continue // 换号重试！
-      break
     }
 
     const startedAt = Date.now()
@@ -2040,7 +2141,7 @@ export async function handleChatCompletions(
     //
     // ⚠️ buddy/workbuddy 是**默认供应商**，绝大多数流量走这里；若只在
     // provider 路径接守卫，越墙熔断对主力渠道等于不存在。
-    const screenedBuddy = await screenZeroOutputStream(peeked.stream, {
+    const screenedBuddy = await screenZeroOutputStream(readyStream, {
       // 客户端主动取消 ⇒ 一律不改道（本项目的既有纪律）
       isCancelled: () => request.signal.aborted,
     })

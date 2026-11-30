@@ -82,7 +82,7 @@ const CLINE_DEVICE_MIN_INTERVAL_MS = 1_000
 const CLINE_LOGIN_SESSION_GRACE_MS = 60_000
 import type { AccountState } from './pool/state.js'
 import type { ProviderModel } from './providers/types.js'
-import type { LoginCredential } from './upstream/auth.js'
+import { isRefreshRevokedError, type LoginCredential } from './upstream/auth.js'
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
 import { anthropicErrorJson, handleMessages, handleMessagesCountTokens } from './gateway/messages.js'
 import { handleResponses } from './gateway/responses.js'
@@ -101,6 +101,7 @@ import {
   buildUnifiedModelEntries,
   isSubkeyModelAllowedWithUnified,
 } from './gateway/unified-models.js'
+import { resolveNextFallbackModel, splitModelPrefix } from './gateway/model-fallback.js'
 import { handleMcp } from './gateway/mcp.js'
 import { WEB_TOOL_MODELS } from './gateway/web-tools.js'
 import {
@@ -4758,6 +4759,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         ...(typeof a.reloginReason === 'string' && a.reloginReason !== ''
           ? { reloginReason: a.reloginReason }
           : {}),
+        ...(a.nonRenewable === true ? { nonRenewable: true } : {}),
+        ...(a.refreshRevoked === true ? { refreshRevoked: true } : {}),
+        ...(typeof expiry[a.uid] === 'number' && expiry[a.uid]! > 0
+          ? { accessTokenLeftSeconds: Math.max(0, Math.floor((expiry[a.uid]! - Date.now()) / 1000)) }
+          : {}),
         reason: a.reason,
         credits: a.credits,
         creditsExpiring: a.creditsExpiring ?? 0,
@@ -5184,10 +5190,81 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 详见下方 `subkeyModelDenied` 的说明。
     const denied = await subkeyModelDenied(request, env, subkeyRecord)
     if (denied !== undefined) return denied
-    const result = await handleChatCompletions(request, env, realm, ctx)
-    // ⚠️ 流式响应必须**原样返回** —— 不要在这里包装或缓冲，
-    // 那会破坏逐字输出并可能超出 CPU 预算。
-    return result.response
+
+    // 模型 `6004 / 14003` 逐级降级链（默认关闭，关闭时 0 额外开销）
+    let fallbackCfg: { enabled: boolean; map: Record<string, string[]> } | undefined
+    try {
+      const rc = await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).getRoutingConfig()
+      if (rc.modelFallbackEnabled === true && rc.modelFallbackMap !== undefined && Object.keys(rc.modelFallbackMap).length > 0) {
+        fallbackCfg = { enabled: true, map: rc.modelFallbackMap }
+      }
+    } catch {}
+
+    if (fallbackCfg === undefined) {
+      const result = await handleChatCompletions(request, env, realm, ctx)
+      // ⚠️ 流式响应必须**原样返回** —— 不要在这里包装或缓冲，
+      // 那会破坏逐字输出并可能超出 CPU 预算。
+      return result.response
+    }
+
+    const rawBodyText = await request.clone().text().catch(() => '')
+    let parsedBody: Record<string, unknown> | undefined
+    try {
+      const obj = JSON.parse(rawBodyText) as unknown
+      if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
+        parsedBody = obj as Record<string, unknown>
+      }
+    } catch {}
+
+    const origModel = typeof parsedBody?.model === 'string' ? parsedBody.model.trim() : ''
+    let currentModel = origModel
+    let currentReq = request
+    const visited = new Set<string>()
+    if (origModel !== '') {
+      visited.add(origModel.toLowerCase())
+      visited.add(splitModelPrefix(origModel).bare.toLowerCase())
+    }
+
+    let hops = 0
+    let lastRes = (await handleChatCompletions(currentReq, env, realm, ctx)).response
+    while (!lastRes.ok && (lastRes.status === 429 || lastRes.status === 503) && parsedBody !== undefined && currentModel !== '') {
+      const errPreview = await lastRes.clone().text().catch(() => '')
+      // 仅对模型限流（6004 / 14003 / rate_limit / 整池冷却）触发降级，绝不对参数错/鉴权错/余额不足降级
+      const isRateOrCool = /6004|14003|rate_limit|cooling|cooldown|no_available_account|全部不可用|限流|冷却/i.test(errPreview)
+      if (!isRateOrCool) break
+
+      const nextModel = resolveNextFallbackModel({
+        currentModel,
+        fallbackMap: fallbackCfg.map,
+        visited,
+        hops,
+        ...(subkeyRecord?.limits.models !== undefined ? { allowedModels: subkeyRecord.limits.models } : {}),
+      })
+      if (nextModel === undefined) break
+
+      hops += 1
+
+      visited.add(nextModel.toLowerCase())
+      visited.add(splitModelPrefix(nextModel).bare.toLowerCase())
+      console.log(`[model-fallback] 模型 ${currentModel} 撞限流/冷却，自动降级至 ${nextModel}`)
+      currentModel = nextModel
+      const nextBody = JSON.stringify({ ...parsedBody, model: nextModel })
+      currentReq = new Request(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: nextBody,
+        signal: request.signal,
+      })
+      lastRes = (await handleChatCompletions(currentReq, env, realm, ctx)).response
+    }
+
+    if (lastRes.ok && currentModel !== '' && currentModel !== origModel) {
+      const headers = new Headers(lastRes.headers)
+      headers.set('X-FLR-Fallback-From', origModel)
+      headers.set('X-FLR-Served-Model', currentModel)
+      return new Response(lastRes.body, { status: lastRes.status, statusText: lastRes.statusText, headers })
+    }
+    return lastRes
   }
 
   // ── OpenAI **Responses API**（新一代客户端：Codex CLI 等） ──
@@ -5983,7 +6060,7 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
     for (const account of accounts) {
       // ⚠️ 停用的账号不动它 —— 用户明确说不用了，续期是多余的上游请求。
       if (account.disabled) continue
-      if (account.needsRelogin === true) continue
+      if (account.needsRelogin === true || account.nonRenewable === true) continue
       const providerId = account.provider ?? DEFAULT_PROVIDER
       const provider = findProvider(providerId)
       // ⚠️ 没有 `refresh` 的家直接跳过（见函数注释的说明）。
@@ -6052,7 +6129,11 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
         const message = error instanceof Error ? error.message : String(error)
         console.error(`[cron] ${providerId} ${account.uid} 主动续期失败：`, message)
         if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
-          await pool.markNeedsRelogin(account.uid, message, now).catch(() => false)
+          await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
+        } else if (isRefreshRevokedError(error)) {
+          await pool
+            .markNeedsRelogin(account.uid, message, now, { nonRenewable: true, refreshRevoked: true })
+            .catch(() => false)
         }
         // 🔴 同时写进面板日志（否则用户只能去 `docker logs` 里找）。
         logBackgroundFailure(pool, {
