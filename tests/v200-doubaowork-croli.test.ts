@@ -1718,3 +1718,80 @@ test('Croli v2.0.5: trial 剩余重置次数展示、ops/home 附加可领任务
   assert.equal(cred.extras['deviceRegistered'], undefined)
   assert.equal(cred.extras['gatewayKey'], undefined)
 })
+
+test('Croli v2.0.7: probeCroliFreeTrial 30s 短时缓存、低水位实时核验、耗尽拦截切号与次日 08:00 自动穿透恢复', async () => {
+  resetCroliRuntimeCaches()
+  const { probeCroliFreeTrial, CROLI_TRIAL_CACHE_TTL_MS } = await import('../src/providers/croli.ts')
+
+  const jwt = makeJwt({ sub: 'user_trial_lock_01', exp: Math.floor(Date.now() / 1000) + 7200 })
+  const cred = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_tl_01' })
+  const baseNow = Date.parse('2026-12-10T12:00:00Z')
+  const nextResetIso = '2026-12-11T00:00:00Z'
+  const nextResetMs = Date.parse(nextResetIso)
+
+  let calls = 0
+  let serverRemaining = 600
+  let serverResets = 6
+  const mockFetch = (async () => {
+    calls += 1
+    return new Response(
+      JSON.stringify({
+        balance: 1300,
+        trial: {
+          active: true,
+          dailyLimitCredits: 1000,
+          usedCredits: 1000 - serverRemaining,
+          remainingCredits: serverRemaining,
+          remainingResets: serverResets,
+          nextResetAt: nextResetIso,
+        },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }) as typeof fetch
+
+  // ① 高水位（600 >= 150）：首次实查，30s 内二次调用命中缓存不重复打上游
+  const p1 = await probeCroliFreeTrial(cred, new AbortController().signal, { fetchImpl: mockFetch, now: baseNow })
+  assert.equal(p1.allowed, true)
+  assert.equal(p1.fromCache, false)
+  assert.equal(p1.total, 1900)
+  assert.equal(p1.expiring, 600)
+  assert.equal(calls, 1)
+
+  const p2 = await probeCroliFreeTrial(cred, new AbortController().signal, { fetchImpl: mockFetch, now: baseNow + 10_000 })
+  assert.equal(p2.allowed, true)
+  assert.equal(p2.fromCache, true)
+  assert.equal(calls, 1, '高水位 30s 内必须复用缓存')
+
+  // ② 超过 30s 且跌破低水位（80 < 150）：此后每次实时查防止偷扣永久积分
+  serverRemaining = 80
+  const p3 = await probeCroliFreeTrial(cred, new AbortController().signal, {
+    fetchImpl: mockFetch,
+    now: baseNow + CROLI_TRIAL_CACHE_TTL_MS + 1000,
+  })
+  assert.equal(p3.allowed, true)
+  assert.equal(p3.expiring, 80)
+  assert.equal(calls, 2)
+
+  serverRemaining = 0
+  const p4 = await probeCroliFreeTrial(cred, new AbortController().signal, {
+    fetchImpl: mockFetch,
+    now: baseNow + CROLI_TRIAL_CACHE_TTL_MS + 2000,
+  })
+  assert.equal(calls, 3, '低水位 (<150) 必须实时查不走缓存，防止漏扣永久积分')
+  assert.equal(p4.allowed, false, '今日免费试用归零必须返回 allowed=false 触发切号')
+  assert.equal(p4.expiring, 0)
+  assert.equal(p4.balance, 1300)
+  assert.equal(p4.earliestExpiry, nextResetMs, '仍有 remainingResets=6 时应保留明早 08:00 自动补满时刻')
+
+  // ③ 到达次日 08:00（now >= nextResetMs）：自动穿透缓存实查并恢复可用
+  serverRemaining = 1000
+  serverResets = 5
+  const p5 = await probeCroliFreeTrial(cred, new AbortController().signal, {
+    fetchImpl: mockFetch,
+    now: nextResetMs + 1000,
+  })
+  assert.equal(calls, 4, '过了次日 08:00 补满时刻必须自动穿透缓存重查')
+  assert.equal(p5.allowed, true)
+  assert.equal(p5.expiring, 1000)
+})

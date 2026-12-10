@@ -1091,12 +1091,27 @@ export interface CroliResolvedDeviceAndKey {
 
 const resolvedDeviceCache = new Map<string, CroliResolvedDeviceAndKey>()
 const deviceRegisterInFlight = new Map<string, Promise<CroliResolvedDeviceAndKey>>()
+const trialBalanceCache = new Map<
+  string,
+  {
+    fetchedAt: number
+    balance: number
+    trial: CroliBalanceDetail['trial']
+    nextResetMs: number
+  }
+>()
 
-/** 清空进程内 Croli 设备/网关 Key 缓存（供测试或凭据变更后调用）。 */
+/** 免费试用额度保护的正常短时缓存（30s）；剩余不足低水位时改为每次实时核验，防偷扣永久积分。 */
+export const CROLI_TRIAL_CACHE_TTL_MS = 30_000
+export const CROLI_TRIAL_EXHAUSTED_CACHE_TTL_MS = 15_000
+export const CROLI_TRIAL_LOW_WATERMARK = 150
+
+/** 清空进程内 Croli 设备/网关 Key/试用额度缓存（供测试或凭据变更后调用）。 */
 export function resetCroliRuntimeCaches(): void {
   resolvedDeviceCache.clear()
   deviceRegisterInFlight.clear()
   refreshInFlight.clear()
+  trialBalanceCache.clear()
 }
 
 function applyResolvedDeviceToCredential(
@@ -2413,6 +2428,93 @@ export async function balance(
   }
 }
 
+export interface CroliFreeTrialProbeResult {
+  /** 今日免费试用额度是否仍有余额（true = 可继续派发；false = 今日已用完，需切号并锁永久积分）。 */
+  allowed: boolean
+  /** 合并余额（永久积分 + 今日免费剩余）。 */
+  total: number
+  /** 今日免费试用剩余额度。 */
+  expiring: number
+  /** 下次自动补满时间戳（ms；试用期结束无下次补满时为 0）。 */
+  earliestExpiry: number
+  /** 永久积分余额。 */
+  balance: number
+  trial: CroliBalanceDetail['trial']
+  fromCache: boolean
+}
+
+/**
+ * 检查 Croli 账号是否仍有「今日免费试用额度」（带短时防刷缓存）：
+ * - 剩余 `>= 150` 时 30s 内直接复用缓存，避免每轮对话额外请求余额接口；
+ * - 剩余 `< 150`（临近耗尽）时实时查询，防止越界静默扣除永久积分；
+ * - 已到 `nextResetAt`（次日 08:00 补满时刻）自动失效缓存触发实查，实现隔天自动恢复可用。
+ */
+export async function probeCroliFreeTrial(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+  options: { fetchImpl?: typeof fetch; now?: number; bypassCache?: boolean } = {},
+): Promise<CroliFreeTrialProbeResult> {
+  const now = options.now ?? Date.now()
+  const cacheKey = credential.uid || fnv1a64Hex(getClerkJwt(credential) || credential.accessToken).slice(0, 16)
+  const cached = options.bypassCache ? undefined : trialBalanceCache.get(cacheKey)
+
+  if (cached !== undefined) {
+    const cachedRemaining = cached.trial ? Math.max(0, cached.trial.remainingCredits) : 0
+    const resetArrived = cached.nextResetMs > 0 && now >= cached.nextResetMs
+    const ttl = cachedRemaining >= CROLI_TRIAL_LOW_WATERMARK
+      ? CROLI_TRIAL_CACHE_TTL_MS
+      : cachedRemaining === 0
+        ? CROLI_TRIAL_EXHAUSTED_CACHE_TTL_MS
+        : 0
+    if (!resetArrived && ttl > 0 && now - cached.fetchedAt < ttl) {
+      return {
+        allowed: cachedRemaining > 0,
+        total: cached.balance + cachedRemaining,
+        expiring: cachedRemaining,
+        earliestExpiry: cached.nextResetMs,
+        balance: cached.balance,
+        trial: cached.trial,
+        fromCache: true,
+      }
+    }
+  }
+
+  const detail = await fetchCroliBalanceDetail(credential, signal, options.fetchImpl ?? globalThis.fetch)
+  const remaining = detail.trial ? Math.max(0, detail.trial.remainingCredits) : 0
+  const parsedReset = detail.trial?.nextResetAt ? Date.parse(detail.trial.nextResetAt) : 0
+  const hasFutureReset =
+    Number.isFinite(parsedReset)
+    && parsedReset > now
+    && (detail.trial?.remainingResets ?? 0) > 0
+  // 只有仍有剩余重置次数或尚未过期时保留 nextResetMs，体验期彻底结束后置 0 永久锁定
+  const earliestExpiry =
+    Number.isFinite(parsedReset) && parsedReset > 0 && (remaining > 0 || hasFutureReset)
+      ? parsedReset
+      : 0
+
+  trialBalanceCache.set(cacheKey, {
+    fetchedAt: now,
+    balance: detail.balance,
+    trial: detail.trial,
+    nextResetMs: earliestExpiry,
+  })
+
+  return {
+    allowed: remaining > 0,
+    total: detail.balance + remaining,
+    expiring: remaining,
+    earliestExpiry,
+    balance: detail.balance,
+    trial: detail.trial,
+    fromCache: false,
+  }
+}
+
+/** 判断 Croli 凭据是否携带可用于查询积分/试用额度的 Clerk JWT。 */
+export function hasCroliClerkJwt(credential: ProviderCredential): boolean {
+  return getClerkJwt(credential) !== ''
+}
+
 // ─────────────────────────── 流式对话 ───────────────────────────
 
 function prepareCroliChatBodyBytes(model: string, body: Record<string, unknown>): {
@@ -2545,8 +2647,8 @@ export async function chat(
 ): Promise<Response> {
   // 可选 freeTrialOnly 保护：试用额度耗尽时直接 429 拦截，防止静默扣费积分余额
   if (credential.extras['freeTrialOnly'] === 'true' || credential.extras['freeTrialOnly'] === '1') {
-    const bal = await fetchCroliBalanceDetail(credential, request.signal)
-    if (!bal.trial || bal.trial.remainingCredits <= 0) {
+    const probe = await probeCroliFreeTrial(credential, request.signal)
+    if (!probe.allowed) {
       throw new CroliProviderError({
         message: 'Croli freeTrialOnly 保护已拦截：该账号今日免费试用额度已用完（防自动扣除积分余额）',
         httpStatus: 429,

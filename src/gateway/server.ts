@@ -87,6 +87,7 @@ import {
 } from './aggregate.js'
 import { snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
+import { hasCroliClerkJwt, probeCroliFreeTrial } from '../providers/croli.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
 import {
@@ -3137,6 +3138,57 @@ export async function handleProviderChat(input: {
       continue
     }
 
+    // ── Croli 实时「仅用今日免费额度 / 保护永久积分」守卫 ──
+    // Croli 服务端在每日 1,000 免费试用额度耗尽后不会报 429，而是静默转扣永久积分；
+    // 当用户在面板开启了 Croli 永久积分锁（或单账号设了 freeTrialOnly）时，发对话前做带短时缓存的实时核验，
+    // 一旦归零立即写回 SQLite（expiring=0）并切下一个还有今日免费额度的账号，绝不误扣永久积分且不罚健康分。
+    let activeCredential = credential
+    if (providerId === 'croli' && !isProviderFreeModel && hasCroliClerkJwt(activeCredential)) {
+      const permLocks = await pool.getPermanentLocks().catch(() => ({} as Record<string, boolean>))
+      const enforceFreeTrial =
+        permLocks['croli'] === true
+        || activeCredential.extras['freeTrialOnly'] === 'true'
+        || activeCredential.extras['freeTrialOnly'] === '1'
+      if (enforceFreeTrial) {
+        let probe: Awaited<ReturnType<typeof probeCroliFreeTrial>> | undefined
+        try {
+          probe = await probeCroliFreeTrial(activeCredential, request.signal)
+        } catch (probeErr) {
+          const msg = probeErr instanceof Error ? probeErr.message : String(probeErr)
+          const st = (probeErr as { httpStatus?: number })?.httpStatus ?? 0
+          if (isProviderAuthFailure('croli', st, msg) && provider.refresh !== undefined) {
+            try {
+              const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
+              await pool.putCredential(picked.uid, fresh, Date.now())
+              activeCredential = fresh
+              probe = await probeCroliFreeTrial(activeCredential, request.signal, { bypassCache: true })
+            } catch {
+              // 续期失败交由后续 chat 路径按既有鉴权策略处理
+            }
+          }
+        }
+        if (probe !== undefined) {
+          if (!probe.fromCache || !probe.allowed) {
+            const syncTask = pool.updateBalance(picked.uid, Date.now(), {
+              credits: probe.total,
+              expiring: probe.expiring,
+              earliestExpiry: probe.earliestExpiry,
+            }).catch(logPoolError('updateBalance'))
+            if (!probe.allowed) await syncTask
+            else if (ctx !== undefined) ctx.waitUntil(syncTask)
+          }
+          if (!probe.allowed) {
+            console.log(`[croli:free-trial-lock] uid=${picked.uid} 今日免费额度已用完（永久积分 ${probe.balance} 受保护），自动切下一个账号`)
+            lastError = {
+              status: 429,
+              message: 'Croli 账号今日免费试用额度已用完，永久积分已被「永久积分锁」保护；若需继续消耗永久积分请在面板关闭该锁。',
+            }
+            continue
+          }
+        }
+      }
+    }
+
     /**
      * 该账号实际生效的防封配置（全局 + 账号级覆盖）。
      *
@@ -3198,19 +3250,19 @@ export async function handleProviderChat(input: {
       }
     }
 
-    const beforeChatExtras = snapshotCredentialExtras(credential)
+    const beforeChatExtras = snapshotCredentialExtras(activeCredential)
     try {
       // 防封：按账号排队 + 抖动 —— **只对 workbuddy 生效**（见 throttle.ts）。
       await throttleUpstream(picked.uid, undefined, undefined, providerId,
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs })
       try {
-        upstream = await provider.chat(credential, {
+        upstream = await provider.chat(activeCredential, {
           model, body: sendBody, signal: request.signal,
           conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
         })
       } finally {
-        if (snapshotCredentialExtras(credential) !== beforeChatExtras) {
-          await pool.putCredential(picked.uid, credential, Date.now()).catch(logPoolError('putCredential'))
+        if (snapshotCredentialExtras(activeCredential) !== beforeChatExtras) {
+          await pool.putCredential(picked.uid, activeCredential, Date.now()).catch(logPoolError('putCredential'))
         }
       }
     } catch (error) {
@@ -3229,7 +3281,7 @@ export async function handleProviderChat(input: {
       if (isProviderAuthFailure(providerId, peStatus, message) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
           await pool.putCredential(picked.uid, fresh, Date.now())
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           await throttleUpstream(picked.uid, undefined, undefined, providerId,

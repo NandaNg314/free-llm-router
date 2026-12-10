@@ -913,11 +913,18 @@ export class AccountPoolDO extends DurableObject<Env> {
       }
 
       // ── 永久积分锁过滤（确认零倍率免费模型不扣积分，自动豁免保留线） ──
+      // Croli 每日免费试用额度于次日 08:00 自动补满（creditsEarliestExpiry），
+      // 若已过补满时刻但后台余额快照尚未刷新，允许放行一次由网关实时核验并刷新快照，实现隔天自动恢复。
+      const croliTrialResetDue =
+        (state.provider ?? 'buddy') === 'croli' &&
+        state.creditsEarliestExpiry > 0 &&
+        now >= state.creditsEarliestExpiry
       if (
         !effectiveIsFreeModel &&
         permLocks[state.provider ?? 'buddy'] === true &&
         state.credits > 0 &&
-        state.creditsExpiring === 0
+        state.creditsExpiring === 0 &&
+        !croliTrialResetDue
       ) {
         permLockSkipped += 1
         if (isPin) {
