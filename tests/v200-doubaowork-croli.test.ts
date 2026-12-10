@@ -1375,3 +1375,181 @@ test('🔴 Croli 防封红线与新号建档：设备名派生原生 DESKTOP-XXX
   assert.equal(cred.extras['gatewayKey'], 'csk_new_account_key_999')
   assert.equal(cred.extras['deviceRegistered'], 'true')
 })
+
+test('Croli: 客户端请求 stream: false 时强制上游 stream: true，并兜底将 200 JSON 补全转为可被网关聚合的标准 SSE', async () => {
+  resetCroliRuntimeCaches()
+  const { aggregateSse } = await import('../src/gateway/stream.ts')
+
+  const dev = await generateCroliDeviceIdentity('nonstream-test')
+  const cred = parseCroliCredential({
+    gatewayKey: 'csk_nonstream_key_123456',
+    devicePrivateJwk: dev.privateJwk,
+    deviceRegistered: true,
+  })
+
+  // ① 客户端传 stream: false，验证发往上游的字节强制包含 stream: true + stream_options.include_usage: true + Accept: text/event-stream
+  let sentHeaders: Record<string, string> = {}
+  let sentBody: Record<string, unknown> = {}
+  const res1 = await withMockFetch(
+    async (_url, init) => {
+      sentHeaders = (init?.headers ?? {}) as Record<string, string>
+      sentBody = JSON.parse(new TextDecoder().decode(init?.body as Uint8Array)) as Record<string, unknown>
+      return new Response(
+        makeSseStream([
+          'data: {"id":"c_ns_1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"非流式正常"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}\n\n',
+          'data: [DONE]\n\n',
+        ]),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      )
+    },
+    () =>
+      croliProvider.chat(cred, {
+        model: 'croli/claude-opus-5.5',
+        body: { messages: [{ role: 'user', content: 'hi' }], stream: false },
+        signal: new AbortController().signal,
+      }),
+  )
+  assert.equal(sentBody['stream'], true, '发往上游必须强制 stream: true 以兼容网关统一 SSE 聚合')
+  assert.deepEqual(sentBody['stream_options'], { include_usage: true })
+  assert.equal(sentHeaders['Accept'], 'text/event-stream')
+  const agg1 = aggregateSse(await readStreamText(res1), { model: 'croli/claude-opus-5.5', now: Date.now() })
+  assert.equal(agg1.choices[0]?.message.content, '非流式正常')
+
+  // ② 兜底：即使上游忽略 stream: true 仍返回 200 application/json 完整对象，也应自动转为可被 aggregateSse 消费的 SSE
+  const res2 = await withMockFetch(
+    async () =>
+      new Response(
+        JSON.stringify({
+          id: 'msg_json_fallback',
+          object: 'chat.completion',
+          created: 1796895999,
+          model: 'claude-opus-5.5',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                reasoning_content: '先想一下',
+                content: 'JSON兜底回复',
+                tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"HZ"}' } }],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+          usage: { prompt_tokens: 12, completion_tokens: 18, total_tokens: 30 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+      ),
+    () =>
+      croliProvider.chat(cred, {
+        model: 'croli/claude-opus-5.5',
+        body: { messages: [{ role: 'user', content: 'hi' }], stream: false },
+        signal: new AbortController().signal,
+      }),
+  )
+  assert.ok((res2.headers.get('content-type') ?? '').includes('text/event-stream'))
+  const sseText = await readStreamText(res2)
+  assert.ok(sseText.includes('data: [DONE]'))
+  const agg2 = aggregateSse(sseText, { model: 'croli/claude-opus-5.5', now: Date.now() })
+  assert.equal(agg2.id, 'msg_json_fallback')
+  assert.equal(agg2.choices[0]?.message.reasoning_content, '先想一下')
+  assert.equal(agg2.choices[0]?.message.content, 'JSON兜底回复')
+  assert.equal(agg2.choices[0]?.finish_reason, 'tool_calls')
+  assert.equal(agg2.choices[0]?.message.tool_calls?.length, 1)
+  assert.deepEqual(agg2.usage, { prompt_tokens: 12, completion_tokens: 18, total_tokens: 30 })
+})
+
+test('🔴 Croli 防烧爆 3 台设备上限：并发 single-flight 只注册 1 次，且 Step 4 失败时绝不丢弃已注册设备私钥', async () => {
+  resetCroliRuntimeCaches()
+  const jwt = makeJwt({ sub: 'user_sf_limit_01', exp: Math.floor(Date.now() / 1000) + 7200 })
+
+  // ① 模拟重启瞬间 3 个请求并发到达同一未绑定设备的账号：必须 single-flight 只调用 1 次 /device/register
+  const credA = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_sf_1' })
+  const credB = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_sf_1' })
+  const credC = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_sf_1' })
+  let registerHits = 0
+  let searchHits = 0
+
+  const [r1, r2, r3] = await withMockFetch(
+    async (url, init) => {
+      if (url.endsWith('/relay/api/device/challenge')) {
+        await new Promise((r) => setTimeout(r, 15))
+        return new Response(JSON.stringify({ challenge: 'ch_sf_once' }), { status: 200 })
+      }
+      if (url.endsWith('/relay/api/device/register')) {
+        registerHits += 1
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        await new Promise((r) => setTimeout(r, 15))
+        return new Response(JSON.stringify({ success: true, deviceId: body['deviceId'] }), { status: 200 })
+      }
+      if (url.endsWith('/relay/api/relay/search')) {
+        searchHits += 1
+        return new Response(JSON.stringify({ data: [{ sk: 'csk_sf_shared_key_001', models: ['gpt-6.1-sol'] }] }), { status: 200 })
+      }
+      return new Response('unexpected', { status: 500 })
+    },
+    () => Promise.all([ensureCroliDeviceAndKey(credA), ensureCroliDeviceAndKey(credB), ensureCroliDeviceAndKey(credC)]),
+  )
+
+  assert.equal(registerHits, 1, '同账号并发必须 single-flight 只注册 1 台设备')
+  assert.equal(searchHits, 1)
+  assert.equal(r1.device.deviceId, r2.device.deviceId)
+  assert.equal(r2.device.deviceId, r3.device.deviceId)
+  assert.equal(credA.extras['deviceRegistered'], 'true')
+  assert.equal(credB.extras['deviceRegistered'], 'true')
+  assert.equal(credC.extras['devicePrivateJwk'], credA.extras['devicePrivateJwk'])
+  assert.equal(credC.extras['gatewayKey'], 'csk_sf_shared_key_001')
+
+  // ② Step 3 注册成功后，即便 Step 4 relay/search 临时 502 失败，设备私钥也已立即写入 credential.extras；
+  // 重启清空内存缓存后再次重试，必须跳过 challenge/register 直接只调 relay/search，零重复注册！
+  resetCroliRuntimeCaches()
+  const credHalf = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_half' })
+  let halfRegisterCalls = 0
+  let halfSearchCalls = 0
+
+  await assert.rejects(() =>
+    withMockFetch(
+      async (url, init) => {
+        if (url.endsWith('/relay/api/device/challenge')) {
+          return new Response(JSON.stringify({ challenge: 'ch_half' }), { status: 200 })
+        }
+        if (url.endsWith('/relay/api/device/register')) {
+          halfRegisterCalls += 1
+          const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          return new Response(JSON.stringify({ success: true, deviceId: body['deviceId'] }), { status: 200 })
+        }
+        if (url.endsWith('/relay/api/relay/search')) {
+          halfSearchCalls += 1
+          return new Response('bad gateway', { status: 502 })
+        }
+        return new Response('unexpected', { status: 500 })
+      },
+      () => ensureCroliDeviceAndKey(credHalf),
+    ),
+  )
+
+  assert.equal(halfRegisterCalls, 1)
+  assert.equal(credHalf.extras['deviceRegistered'], 'true', 'Step 3 成功后必须立即写回 deviceRegistered，防止 Step 4 失败丢私钥')
+  assert.ok(credHalf.extras['devicePrivateJwk'], 'Step 3 成功后必须立即写回 devicePrivateJwk')
+
+  // 模拟服务重启清空进程缓存
+  resetCroliRuntimeCaches()
+  const recovered = await withMockFetch(
+    async (url) => {
+      if (url.endsWith('/relay/api/device/challenge') || url.endsWith('/relay/api/device/register')) {
+        throw new Error(`已注册设备绝不能重复调用：${url}`)
+      }
+      if (url.endsWith('/relay/api/relay/search')) {
+        halfSearchCalls += 1
+        return new Response(JSON.stringify({ data: [{ sk: 'csk_recovered_key_888', models: ['claude-opus-5.5'] }] }), { status: 200 })
+      }
+      return new Response('unexpected', { status: 500 })
+    },
+    () => ensureCroliDeviceAndKey(credHalf),
+  )
+
+  assert.equal(halfRegisterCalls, 1, '重启恢复只应调 relay/search，绝不能再次调 /device/register')
+  assert.equal(halfSearchCalls, 2)
+  assert.equal(recovered.gatewayKey, 'csk_recovered_key_888')
+  assert.equal(credHalf.extras['gatewayKey'], 'csk_recovered_key_888')
+})

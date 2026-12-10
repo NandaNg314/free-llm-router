@@ -85,7 +85,7 @@ import {
   type AggregateCandidate,
   type ProviderCatalog,
 } from './aggregate.js'
-import { splitModelName, type ProviderCredential } from '../providers/types.js'
+import { snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
@@ -3198,14 +3198,21 @@ export async function handleProviderChat(input: {
       }
     }
 
+    const beforeChatExtras = snapshotCredentialExtras(credential)
     try {
       // 防封：按账号排队 + 抖动 —— **只对 workbuddy 生效**（见 throttle.ts）。
       await throttleUpstream(picked.uid, undefined, undefined, providerId,
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs })
-      upstream = await provider.chat(credential, {
-        model, body: sendBody, signal: request.signal,
-        conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
-      })
+      try {
+        upstream = await provider.chat(credential, {
+          model, body: sendBody, signal: request.signal,
+          conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
+        })
+      } finally {
+        if (snapshotCredentialExtras(credential) !== beforeChatExtras) {
+          await pool.putCredential(picked.uid, credential, Date.now()).catch(logPoolError('putCredential'))
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown }
@@ -3227,10 +3234,18 @@ export async function handleProviderChat(input: {
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           await throttleUpstream(picked.uid, undefined, undefined, providerId,
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs })
-          const retry = await provider.chat(fresh, {
-            model, body, signal: request.signal,
-            conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
-          })
+          const beforeRetryExtras = snapshotCredentialExtras(fresh)
+          let retry: Response
+          try {
+            retry = await provider.chat(fresh, {
+              model, body, signal: request.signal,
+              conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
+            })
+          } finally {
+            if (snapshotCredentialExtras(fresh) !== beforeRetryExtras) {
+              await pool.putCredential(picked.uid, fresh, Date.now()).catch(logPoolError('putCredential'))
+            }
+          }
           if (retry.ok && retry.body !== null) {
             const startedAt2 = Date.now()
             return {
@@ -4278,6 +4293,14 @@ function isProviderAuthFailure(providerId: string, status: number, detail: strin
   if (providerId === 'codearts') {
     return isCodeArtsAuthFailure(status, detail)
   }
+  if (providerId === 'croli') {
+    // Croli 设备签名门槛 / 3 台设备上限 / 账号封禁均返回 HTTP 403，属于设备或账号状态而非 JWT 过期，
+    // 绝不能误触发 Clerk 一次性 refresh_token 续期导致令牌白白消耗。
+    if (/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(detail)) {
+      return false
+    }
+    return status === 401 || /session_expired|unauthor|invalid[\W_]+(?:\w+[\W_]+){0,2}?token|token[\W_]+(?:\w+[\W_]+){0,2}?expir/i.test(detail)
+  }
   return isAuthLikeFailure(status, detail)
 }
 
@@ -5005,7 +5028,15 @@ async function probeExpiries(
         out.set(key, EXPIRY_UNUSABLE)
         continue
       }
-      const balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+      const beforeBalExtras = snapshotCredentialExtras(credential)
+      let balance: Awaited<ReturnType<typeof balanceFn>>
+      try {
+        balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+      } finally {
+        if (snapshotCredentialExtras(credential) !== beforeBalExtras) {
+          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+        }
+      }
       // ⚠️ `earliestExpiry` 是**绝对 epoch ms**；`0` = 未知（不是「已过期」）。
       // 未知 ⇒ 用「长期」还是「查不到」？本项目取**查不到**（保守）：
       // 我们没能确定它的临期情况，就不该假装它长期有效而去优先烧别家。

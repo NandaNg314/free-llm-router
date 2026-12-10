@@ -1088,11 +1088,26 @@ export interface CroliResolvedDeviceAndKey {
 }
 
 const resolvedDeviceCache = new Map<string, CroliResolvedDeviceAndKey>()
+const deviceRegisterInFlight = new Map<string, Promise<CroliResolvedDeviceAndKey>>()
 
 /** 清空进程内 Croli 设备/网关 Key 缓存（供测试或凭据变更后调用）。 */
 export function resetCroliRuntimeCaches(): void {
   resolvedDeviceCache.clear()
+  deviceRegisterInFlight.clear()
   refreshInFlight.clear()
+}
+
+function applyResolvedDeviceToCredential(
+  credential: ProviderCredential,
+  device: CroliDeviceIdentity,
+  gatewayKey?: string,
+): void {
+  if (gatewayKey) credential.extras['gatewayKey'] = gatewayKey
+  credential.extras['deviceId'] = device.deviceId
+  credential.extras['devicePublicKey'] = device.publicKey
+  credential.extras['devicePrivateJwk'] = JSON.stringify(device.privateJwk)
+  credential.extras['machineHash'] = device.machineHash
+  credential.extras['deviceRegistered'] = 'true'
 }
 
 function getClerkJwt(credential: ProviderCredential): string {
@@ -1264,6 +1279,8 @@ export async function ensureCroliDeviceAndKey(
   const cacheKey = `${credential.uid}:${fnv1a64Hex(credential.accessToken).slice(0, 12)}`
   const cached = resolvedDeviceCache.get(cacheKey)
   if (cached && !options.forceRegister) {
+    // 同步回写到当前 credential.extras，便于外层在老号首次迁移时把设备身份加密落盘到 SQLite
+    applyResolvedDeviceToCredential(credential, cached.device, cached.gatewayKey)
     return cached
   }
 
@@ -1283,133 +1300,165 @@ export async function ensureCroliDeviceAndKey(
     })
   }
 
-  const device = existingDevice ?? (await generateCroliDeviceIdentity(credential.uid))
-
-  // Step 1: POST /relay/api/device/challenge
-  const challengeRes = await croliSafeFetch(
-    CROLI_DEVICE_CHALLENGE_URL,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${clerkJwt}`,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': CROLI_USER_AGENT,
-      },
-      body: '{}',
-      signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
-    },
-    fetchImpl,
-  )
-  const challengeData = (await challengeRes.json().catch(() => null)) as Record<string, unknown> | null
-  const challenge = cleanSecret(challengeData?.['challenge'])
-  if (!challengeRes.ok || !challenge) {
-    const errText = cleanSecret(challengeData?.['error']) || cleanSecret(challengeData?.['message']) || `HTTP ${challengeRes.status}`
-    throw new CroliProviderError({
-      message: `Croli 设备注册挑战失败：${errText}`,
-      httpStatus: challengeRes.status || 502,
-      retryable: challengeRes.status >= 500 || challengeRes.status === 429,
-      code: challengeRes.status === 401 ? 'croli_device_401' : 'croli_device_challenge_failed',
-      category: challengeRes.status === 401 ? 'auth' : 'device_auth',
-      isDeviceAuthError: challengeRes.status !== 401,
-      shouldClearSession: challengeRes.status === 401,
-    })
+  // 同账号并发 single-flight 锁：防止重启/冷启动瞬间并发来的 chat + balance + listModels
+  // 同时生成多把随机 ECDSA 私钥并反复调用 /device/register，瞬间烧爆 3 台设备上限。
+  const inFlightKey = `${credential.uid || fnv1a64Hex(clerkJwt).slice(0, 16)}:${options.forceRegister ? 'force' : 'normal'}`
+  const existingTask = !options.fetchImpl ? deviceRegisterInFlight.get(inFlightKey) : undefined
+  if (existingTask) {
+    const shared = await existingTask
+    applyResolvedDeviceToCredential(credential, shared.device, shared.gatewayKey)
+    return shared
   }
 
-  // Step 2: 签 croli-device-register\n<challenge>\n<machineHash>
-  const registerCanonical = `croli-device-register\n${challenge}\n${device.machineHash}`
-  const registerSignature = await signDerBase64Url(device.privateJwk, registerCanonical)
+  const runEnsure = async (): Promise<CroliResolvedDeviceAndKey> => {
+    let registeredDevice: CroliDeviceIdentity
 
-  // Step 3: POST /relay/api/device/register
-  const registerRes = await croliSafeFetch(
-    CROLI_DEVICE_REGISTER_URL,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${clerkJwt}`,
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': CROLI_USER_AGENT,
-      },
-      body: JSON.stringify({
-        deviceId: device.deviceId,
-        publicKey: device.publicKey,
-        challenge,
-        signature: registerSignature,
-        keyStorage: 'keychain',
-        machineHash: device.machineHash,
-        // 防风控红线（croli-bridge #3）：严禁上报第三方路由器/插件名称，按账号稳定派生原生 Windows 机器名
-        deviceName: options.deviceName ?? deriveCroliDeviceName(credential.uid),
-        deviceModel: options.deviceModel ?? CROLI_DEFAULT_DEVICE_MODEL,
-      }),
-      signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
-    },
-    fetchImpl,
-  )
-  const registerData = (await registerRes.json().catch(() => null)) as Record<string, unknown> | null
+    // 若设备私钥已成功注册但仅缺 gatewayKey（例如上次 Step 4 relay/search 偶发超时），
+    // 直接跳过 Step 1-3 设备注册，避免白白多烧一个设备名额。
+    if (existingDevice && existingDevice.registered !== false && !options.forceRegister) {
+      registeredDevice = existingDevice
+    } else {
+      const device = existingDevice ?? (await generateCroliDeviceIdentity(credential.uid))
 
-  if (!registerRes.ok || registerData?.['success'] !== true) {
-    const errCode = cleanSecret(registerData?.['error']) || cleanSecret(registerData?.['code']) || `http_${registerRes.status}`
-    if (errCode === 'account_device_limit') {
-      throw new CroliProviderError({
-        message: '该 Croli 账号已达到 3 台设备上限（account_device_limit），请先在 Croli 设置中移除旧设备后重试',
-        httpStatus: registerRes.status || 403,
-        retryable: true,
-        code: 'account_device_limit',
-        category: 'device_limit',
-        isDeviceAuthError: true,
-        shouldClearSession: false,
-      })
+      // Step 1: POST /relay/api/device/challenge
+      const challengeRes = await croliSafeFetch(
+        CROLI_DEVICE_CHALLENGE_URL,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${clerkJwt}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': CROLI_USER_AGENT,
+          },
+          body: '{}',
+          signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
+        },
+        fetchImpl,
+      )
+      const challengeData = (await challengeRes.json().catch(() => null)) as Record<string, unknown> | null
+      const challenge = cleanSecret(challengeData?.['challenge'])
+      if (!challengeRes.ok || !challenge) {
+        const errText = cleanSecret(challengeData?.['error']) || cleanSecret(challengeData?.['message']) || `HTTP ${challengeRes.status}`
+        throw new CroliProviderError({
+          message: `Croli 设备注册挑战失败：${errText}`,
+          httpStatus: challengeRes.status || 502,
+          retryable: challengeRes.status >= 500 || challengeRes.status === 429,
+          code: challengeRes.status === 401 ? 'croli_device_401' : 'croli_device_challenge_failed',
+          category: challengeRes.status === 401 ? 'auth' : 'device_auth',
+          isDeviceAuthError: challengeRes.status !== 401,
+          shouldClearSession: challengeRes.status === 401,
+        })
+      }
+
+      // Step 2: 签 croli-device-register\n<challenge>\n<machineHash>
+      const registerCanonical = `croli-device-register\n${challenge}\n${device.machineHash}`
+      const registerSignature = await signDerBase64Url(device.privateJwk, registerCanonical)
+
+      // Step 3: POST /relay/api/device/register
+      const registerRes = await croliSafeFetch(
+        CROLI_DEVICE_REGISTER_URL,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${clerkJwt}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': CROLI_USER_AGENT,
+          },
+          body: JSON.stringify({
+            deviceId: device.deviceId,
+            publicKey: device.publicKey,
+            challenge,
+            signature: registerSignature,
+            keyStorage: 'keychain',
+            machineHash: device.machineHash,
+            // 防风控红线（croli-bridge #3）：严禁上报第三方路由器/插件名称，按账号稳定派生原生 Windows 机器名
+            deviceName: options.deviceName ?? deriveCroliDeviceName(credential.uid),
+            deviceModel: options.deviceModel ?? CROLI_DEFAULT_DEVICE_MODEL,
+          }),
+          signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
+        },
+        fetchImpl,
+      )
+      const registerData = (await registerRes.json().catch(() => null)) as Record<string, unknown> | null
+
+      if (!registerRes.ok || registerData?.['success'] !== true) {
+        const errCode = cleanSecret(registerData?.['error']) || cleanSecret(registerData?.['code']) || `http_${registerRes.status}`
+        if (errCode === 'account_device_limit') {
+          throw new CroliProviderError({
+            message: '该 Croli 账号已达到 3 台设备上限（account_device_limit），请先在 Croli 设置中移除旧设备后重试',
+            httpStatus: registerRes.status || 403,
+            retryable: true,
+            code: 'account_device_limit',
+            category: 'device_limit',
+            isDeviceAuthError: true,
+            shouldClearSession: false,
+          })
+        }
+        if (errCode === 'device_account_limit') {
+          throw new CroliProviderError({
+            message: '当前设备已绑定过多 Croli 账号（device_account_limit），请更换设备种子或清理旧账号后重试',
+            httpStatus: registerRes.status || 403,
+            retryable: true,
+            code: 'device_account_limit',
+            category: 'device_limit',
+            isDeviceAuthError: true,
+            shouldClearSession: false,
+          })
+        }
+        throw new CroliProviderError({
+          message: `Croli 设备注册被拒（${errCode}）`,
+          httpStatus: registerRes.status || 403,
+          retryable: registerRes.status >= 500,
+          code: errCode,
+          category: registerRes.status === 401 ? 'auth' : 'device_auth',
+          isDeviceAuthError: registerRes.status !== 401,
+          shouldClearSession: registerRes.status === 401,
+        })
+      }
+
+      registeredDevice = {
+        ...device,
+        deviceId: cleanSecret(registerData?.['deviceId']) || device.deviceId,
+        registered: true,
+      }
+
+      // 🔴 Step 3 一旦成功立即写入 credential.extras：即使紧接着的 Step 4 relay/search 临时超时，
+      // 外层 finally 也会把已注册成功的设备私钥落盘到 SQLite，绝不白烧设备名额。
+      applyResolvedDeviceToCredential(credential, registeredDevice)
     }
-    if (errCode === 'device_account_limit') {
-      throw new CroliProviderError({
-        message: '当前设备已绑定过多 Croli 账号（device_account_limit），请更换设备种子或清理旧账号后重试',
-        httpStatus: registerRes.status || 403,
-        retryable: true,
-        code: 'device_account_limit',
-        category: 'device_limit',
-        isDeviceAuthError: true,
-        shouldClearSession: false,
-      })
+
+    // Step 4: GET /relay/api/relay/search 换取 csk_
+    const relay = existingKey
+      ? { gatewayKey: existingKey, models: [] as string[] }
+      : await fetchRelaySearchKey(clerkJwt, signal, fetchImpl)
+
+    applyResolvedDeviceToCredential(credential, registeredDevice, relay.gatewayKey)
+
+    const resolved: CroliResolvedDeviceAndKey = {
+      gatewayKey: relay.gatewayKey,
+      device: registeredDevice,
+      registered: true,
+      models: relay.models,
     }
-    throw new CroliProviderError({
-      message: `Croli 设备注册被拒（${errCode}）`,
-      httpStatus: registerRes.status || 403,
-      retryable: registerRes.status >= 500,
-      code: errCode,
-      category: registerRes.status === 401 ? 'auth' : 'device_auth',
-      isDeviceAuthError: registerRes.status !== 401,
-      shouldClearSession: registerRes.status === 401,
-    })
+    resolvedDeviceCache.set(cacheKey, resolved)
+    return resolved
   }
 
-  const registeredDevice: CroliDeviceIdentity = {
-    ...device,
-    deviceId: cleanSecret(registerData?.['deviceId']) || device.deviceId,
-    registered: true,
+  if (options.fetchImpl) {
+    return runEnsure()
   }
 
-  // Step 4: GET /relay/api/relay/search 换取 csk_
-  const relay = existingKey
-    ? { gatewayKey: existingKey, models: [] as string[] }
-    : await fetchRelaySearchKey(clerkJwt, signal, fetchImpl)
-
-  // 回写到凭据 extras（不破坏原有字段）
-  credential.extras['gatewayKey'] = relay.gatewayKey
-  credential.extras['deviceId'] = registeredDevice.deviceId
-  credential.extras['devicePublicKey'] = registeredDevice.publicKey
-  credential.extras['devicePrivateJwk'] = JSON.stringify(registeredDevice.privateJwk)
-  credential.extras['machineHash'] = registeredDevice.machineHash
-  credential.extras['deviceRegistered'] = 'true'
-
-  const resolved: CroliResolvedDeviceAndKey = {
-    gatewayKey: relay.gatewayKey,
-    device: registeredDevice,
-    registered: true,
-    models: relay.models,
+  const task = runEnsure()
+  deviceRegisterInFlight.set(inFlightKey, task)
+  try {
+    return await task
+  } finally {
+    if (deviceRegisterInFlight.get(inFlightKey) === task) {
+      deviceRegisterInFlight.delete(inFlightKey)
+    }
   }
-  resolvedDeviceCache.set(cacheKey, resolved)
-  return resolved
 }
 
 // ─────────────────────────── Clerk 一次性 Refresh Token 续期 ───────────────────────────
@@ -2149,35 +2198,126 @@ export async function balance(
 
 function prepareCroliChatBodyBytes(model: string, body: Record<string, unknown>): {
   bytes: Uint8Array
-  isStream: boolean
+  cleanModel: string
 } {
   const cleanModel = (model || CROLI_DEFAULT_MODEL).trim().replace(/^croli\//i, '')
   const out: Record<string, unknown> = { ...body, model: cleanModel }
-  const isStream = out['stream'] !== false
-  if (out['stream'] === undefined) out['stream'] = true
 
-  if (isStream) {
-    const existingStreamOpts =
-      out['stream_options'] !== null && typeof out['stream_options'] === 'object' && !Array.isArray(out['stream_options'])
-        ? (out['stream_options'] as Record<string, unknown>)
-        : {}
-    if (existingStreamOpts['include_usage'] === undefined) {
-      out['stream_options'] = { ...existingStreamOpts, include_usage: true }
-    }
+  // 为什么强制发往上游 stream: true：
+  // 1. 网关 server.ts 统一按 SSE 消费所有 provider 的 chat() 响应，客户端传 stream: false 时
+  //    由网关层 aggregateSse 聚合成标准 JSON 并精准记录 usage；若向 Croli 透传 stream: false，
+  //    上游返回 application/json 会被网关误判为「上游返回了空响应」。
+  // 2. Croli 思考模型（如 gpt-6.1-sol / claude-opus-5.5）非流式首字节等待极长易超时，
+  //    强制流式可享受上游 : PING 心跳保活。
+  out['stream'] = true
+
+  const existingStreamOpts =
+    out['stream_options'] !== null && typeof out['stream_options'] === 'object' && !Array.isArray(out['stream_options'])
+      ? (out['stream_options'] as Record<string, unknown>)
+      : {}
+  if (existingStreamOpts['include_usage'] === undefined) {
+    out['stream_options'] = { ...existingStreamOpts, include_usage: true }
   }
 
   const serialized = JSON.stringify(out)
   return {
     bytes: new TextEncoder().encode(serialized),
-    isStream,
+    cleanModel,
   }
 }
 
 /**
- * 发起 Croli 流式/非流式对话（`POST https://ds.croli.net/v1/chat/completions`）：
+ * 兜底转换：若上游在异常情况下忽略 `stream: true` 仍返回 200 `application/json`
+ * 的非流式 `chat.completion` 对象，将其转为标准 OpenAI SSE 流供网关层统一消费与聚合。
+ */
+export function wrapCroliJsonCompletionAsSse(
+  payload: Record<string, unknown>,
+  fallbackModel: string,
+): string | null {
+  const choices = payload['choices']
+  if (!Array.isArray(choices) || choices.length === 0) return null
+  const first = choices[0]
+  if (first === null || typeof first !== 'object' || Array.isArray(first)) return null
+  const ch = first as Record<string, unknown>
+  const msg =
+    ch['message'] !== null && typeof ch['message'] === 'object' && !Array.isArray(ch['message'])
+      ? (ch['message'] as Record<string, unknown>)
+      : null
+  if (msg === null) return null
+
+  const id = typeof payload['id'] === 'string' && payload['id'] ? payload['id'] : `chatcmpl-croli-${Date.now()}`
+  const created = typeof payload['created'] === 'number' ? payload['created'] : Math.floor(Date.now() / 1000)
+  const model = typeof payload['model'] === 'string' && payload['model'] ? payload['model'] : fallbackModel
+
+  const delta: Record<string, unknown> = { role: 'assistant' }
+  let hasOutput = false
+
+  if (typeof msg['reasoning_content'] === 'string' && msg['reasoning_content'] !== '') {
+    delta['reasoning_content'] = msg['reasoning_content']
+    hasOutput = true
+  }
+  if (typeof msg['content'] === 'string' && msg['content'] !== '') {
+    delta['content'] = msg['content']
+    hasOutput = true
+  }
+  if (typeof msg['refusal'] === 'string' && msg['refusal'] !== '') {
+    delta['refusal'] = msg['refusal']
+    hasOutput = true
+  }
+  if (msg['function_call'] !== null && typeof msg['function_call'] === 'object' && !Array.isArray(msg['function_call'])) {
+    delta['function_call'] = msg['function_call']
+    hasOutput = true
+  }
+  if (Array.isArray(msg['tool_calls']) && msg['tool_calls'].length > 0) {
+    delta['tool_calls'] = msg['tool_calls'].map((tc, idx) => {
+      if (tc !== null && typeof tc === 'object' && !Array.isArray(tc)) {
+        const rec = tc as Record<string, unknown>
+        return typeof rec['index'] === 'number' ? rec : { index: idx, ...rec }
+      }
+      return tc
+    })
+    hasOutput = true
+  }
+
+  const finishReason =
+    typeof ch['finish_reason'] === 'string' && ch['finish_reason'] !== ''
+      ? ch['finish_reason']
+      : (Array.isArray(delta['tool_calls']) ? 'tool_calls' : 'stop')
+
+  const lines: string[] = []
+  if (hasOutput) {
+    lines.push(
+      `data: ${JSON.stringify({
+        id,
+        object: 'chat.completion.chunk',
+        created,
+        model,
+        choices: [{ index: 0, delta, finish_reason: null }],
+      })}\n\n`,
+    )
+  }
+
+  const finalFrame: Record<string, unknown> = {
+    id,
+    object: 'chat.completion.chunk',
+    created,
+    model,
+    choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
+  }
+  if (payload['usage'] !== undefined && payload['usage'] !== null) {
+    finalFrame['usage'] = payload['usage']
+  }
+  lines.push(`data: ${JSON.stringify(finalFrame)}\n\n`)
+  lines.push('data: [DONE]\n\n')
+  return lines.join('')
+}
+
+/**
+ * 发起 Croli 对话（`POST https://ds.croli.net/v1/chat/completions`）：
  * - 支持 `freeTrialOnly` 保护（免费试用耗尽时直接抛 429，防止误扣积分）；
+ * - 强制上游 `stream: true` + `stream_options: { include_usage: true }`，确保网关非流式聚合与 `: PING` 保活一致；
  * - 严格按最终发送的字节串计算 SHA-256 与 4 个 ECDSA P-256 设备签名头；
- * - 流式请求自动补齐 `stream_options: { include_usage: true }`，原样透传 `: PING` 心跳与 `reasoning_content`；
+ * - 兜底将上游偶发返回的 200 JSON `chat.completion` 转为标准 OpenAI SSE 帧，避免误判空响应；
  * - 严格改写错误状态码与设备签错语义。
  */
 export async function chat(
@@ -2200,7 +2340,7 @@ export async function chat(
   }
 
   const resolved = await ensureCroliDeviceAndKey(credential, request.signal)
-  const { bytes, isStream } = prepareCroliChatBodyBytes(request.model, request.body)
+  const { bytes, cleanModel } = prepareCroliChatBodyBytes(request.model, request.body)
   const targetUrl = assertSafeCroliUrl(CROLI_CHAT_COMPLETIONS_URL)
 
   const signedHeaders = await signCroliRequest({
@@ -2215,7 +2355,7 @@ export async function chat(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${resolved.gatewayKey}`,
     'Content-Type': 'application/json',
-    Accept: isStream ? 'text/event-stream' : 'application/json',
+    Accept: 'text/event-stream',
     'User-Agent': CROLI_USER_AGENT,
     ...signedHeaders,
   }
@@ -2245,6 +2385,32 @@ export async function chat(
   if (!res.ok) {
     const text = await res.text().catch(() => '')
     throw classifyCroliHttpError(res.status, text, res.headers)
+  }
+
+  // 兜底：若上游仍回 200 application/json（而非 text/event-stream），转为标准 OpenAI SSE 帧
+  const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+  if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+    const rawText = await res.text().catch(() => '')
+    let parsed: unknown = null
+    try {
+      parsed = rawText ? JSON.parse(rawText) : null
+    } catch {
+      parsed = null
+    }
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rec = parsed as Record<string, unknown>
+      if (rec['error'] !== undefined && !Array.isArray(rec['choices'])) {
+        throw classifyCroliHttpError(res.status, rawText, res.headers)
+      }
+      const sse = wrapCroliJsonCompletionAsSse(rec, cleanModel)
+      if (sse !== null) {
+        return new Response(sse, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+        })
+      }
+    }
+    throw classifyCroliHttpError(502, rawText || 'Croli 上游返回了不可解析的 JSON 响应', res.headers)
   }
 
   // 直接返回上游响应流（原样透传 `: PING` 心跳、OpenAI SSE chunk 与 `reasoning_content`）

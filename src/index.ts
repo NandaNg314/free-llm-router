@@ -229,7 +229,7 @@ import {
   providerIds,
   PROVIDERS,
 } from './providers/index.js'
-import { splitModelName, ProviderError, type ProviderCredential } from './providers/types.js'
+import { snapshotCredentialExtras, splitModelName, ProviderError, type ProviderCredential } from './providers/types.js'
 import {
   AGGREGATE_AUTO,
   AGGREGATE_PROVIDER_ID,
@@ -399,8 +399,19 @@ async function withRefreshRetry<T>(
   credential: ProviderCredential,
   call: (credential: ProviderCredential) => Promise<T>,
 ): Promise<{ credential: ProviderCredential; value: T }> {
+  const writeUid =
+    providerId === DEFAULT_PROVIDER || credential.uid.startsWith(`${providerId}:`)
+      ? credential.uid
+      : `${providerId}:${credential.uid}`
+  const beforeExtras = snapshotCredentialExtras(credential)
   try {
-    return { credential, value: await call(credential) }
+    try {
+      return { credential, value: await call(credential) }
+    } finally {
+      if (snapshotCredentialExtras(credential) !== beforeExtras) {
+        await pool.putCredential(writeUid, credential, Date.now()).catch(() => undefined)
+      }
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     // ⚠️ 判据要**宽**，因为各家的鉴权错误文案千差万别：
@@ -418,9 +429,12 @@ async function withRefreshRetry<T>(
     const isAuth =
       providerId === 'codearts'
         ? isCodeArtsAuthFailure(0, message)
-        : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|APIG\.0602|\b401\b|\b403\b/i.test(
-            message,
-          )
+        : providerId === 'croli'
+          ? !/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(message)
+            && /auth_error|unauthor|session_expired|invalid.?token|token.?expir|expired|\b401\b/i.test(message)
+          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|APIG\.0602|\b401\b|\b403\b/i.test(
+              message,
+            )
     if (!isAuth) throw error
 
     const provider = findProvider(providerId)
@@ -441,13 +455,16 @@ async function withRefreshRetry<T>(
       }
       throw refreshErr
     }
-    const writeUid =
-      providerId === DEFAULT_PROVIDER || credential.uid.startsWith(`${providerId}:`)
-        ? credential.uid
-        : `${providerId}:${credential.uid}`
     await pool.putCredential(writeUid, fresh, Date.now())
     console.warn(`[refresh] ${providerId} 续期成功，已回写凭据`)
-    return { credential: fresh, value: await call(fresh) }
+    const beforeFreshExtras = snapshotCredentialExtras(fresh)
+    try {
+      return { credential: fresh, value: await call(fresh) }
+    } finally {
+      if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
+        await pool.putCredential(writeUid, fresh, Date.now()).catch(() => undefined)
+      }
+    }
   }
 }
 
@@ -4209,7 +4226,16 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         // ⚠️ 经 `unknown` 中转：存储里放的是 ProviderCredential（各供应商形态不同），
         // 而 `getCredential` 的返回类型被标注成 LoginCredential（历史原因）。
         // 边界处断言一次，符合本项目「跨存储边界断言一次」的纪律。
-        const b = await balanceFn(credential as unknown as ProviderCredential, AbortSignal.timeout(30_000))
+        const providerCred = credential as unknown as ProviderCredential
+        const beforeExtras = snapshotCredentialExtras(providerCred)
+        let b: Awaited<ReturnType<typeof balanceFn>>
+        try {
+          b = await balanceFn(providerCred, AbortSignal.timeout(30_000))
+        } finally {
+          if (snapshotCredentialExtras(providerCred) !== beforeExtras) {
+            await pool.putCredential(a.uid, providerCred, Date.now()).catch(() => undefined)
+          }
+        }
         out.push({
           uid: a.uid,
           // ⚠️ 必须回传 provider：面板按供应商卡片汇总积分，
@@ -6532,17 +6558,27 @@ export async function executeAccountBalanceRefresh(
 
   try {
     let b: Awaited<ReturnType<typeof provider.balance>>
+    const beforeBalExtras = snapshotCredentialExtras(credential)
     try {
-      b = await provider.balance(credential, makeSignal(20_000))
+      try {
+        b = await provider.balance(credential, makeSignal(20_000))
+      } finally {
+        if (snapshotCredentialExtras(credential) !== beforeBalExtras) {
+          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+        }
+      }
     } catch (error) {
       if (options.signal?.aborted) throw error
       const message = error instanceof Error ? error.message : String(error)
       const isAuth =
         providerId === 'codearts'
           ? isCodeArtsAuthFailure(0, message)
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
-              message,
-            )
+          : providerId === 'croli'
+            ? !/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(message)
+              && /auth_error|unauthor|session_expired|invalid.?token|token.?expir|expired|\b401\b/i.test(message)
+            : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
+                message,
+              )
       if (!isAuth || provider.refresh === undefined) throw error
       console.warn(`[${tag}] ${providerId} ${account.uid} 余额刷新撞鉴权错误，尝试续期：${message}`)
       const fresh =
@@ -6552,7 +6588,14 @@ export async function executeAccountBalanceRefresh(
       await pool.putCredential(account.uid, fresh, now)
       console.log(`[${tag}] ${providerId} ${account.uid} 续期成功，重试余额查询`)
       credential = fresh
-      b = await provider.balance(fresh, makeSignal(20_000))
+      const beforeFreshExtras = snapshotCredentialExtras(fresh)
+      try {
+        b = await provider.balance(fresh, makeSignal(20_000))
+      } finally {
+        if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
+          await pool.putCredential(account.uid, fresh, Date.now()).catch(() => undefined)
+        }
+      }
     }
 
     await pool.noteAuthSuccess(account.uid).catch(() => undefined)
@@ -6840,7 +6883,12 @@ export async function runScheduledProviderCheckins(
     if (credential === undefined) continue
 
     // Croli 纯 csk_ 网关 Key 无 Clerk JWT 无法调积分中心，静默跳过避免每轮刷无效报错
-    if (providerId === 'croli' && !credential.extras['clerkJwt'] && !credential.accessToken.startsWith('eyJ')) {
+    if (
+      providerId === 'croli'
+      && !credential.extras['croliAccessToken']
+      && !credential.extras['clerkJwt']
+      && !credential.accessToken.startsWith('eyJ')
+    ) {
       skipped += 1
       continue
     }
@@ -6871,6 +6919,7 @@ export async function runScheduledProviderCheckins(
         )
         // 签到后顺手刷新余额并落入 SQLite 积分快照账本（失败不影响签到结果）
         if (provider.capabilities.balance && provider.balance !== undefined) {
+          const beforeExtras = snapshotCredentialExtras(credential)
           try {
             const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
             await pool.updateBalance(account.uid, at, {
@@ -6881,6 +6930,10 @@ export async function runScheduledProviderCheckins(
             await pool.clearHardIfRecovered(account.uid, bal.total, at).catch(() => {})
           } catch {
             // 余额刷新失败不回滚已完成的签到记录
+          } finally {
+            if (snapshotCredentialExtras(credential) !== beforeExtras) {
+              await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+            }
           }
         }
       }
