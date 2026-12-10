@@ -16,21 +16,26 @@ import {
   RACCOON_CLIENT_NAME,
   RACCOON_CLIENT_PLATFORM,
   RACCOON_CLIENT_VERSION,
+  RACCOON_IAM_PREFIX,
+  RACCOON_QR_APPNAME,
   RACCOON_REFRESH_MAX_LEAD_MS,
   RACCOON_REFRESH_MIN_LEAD_MS,
   computeRaccoonRefreshLeadMs,
   encodeRaccoonTitleHeader,
+  enrichRaccoonCredential,
   ensureRaccoonIamConfirm,
   fetchLoginRewardStatus,
   isRaccoonSessionCapped,
   parseRaccoonCatalog,
   parseRaccoonMaxTokensRange,
+  pollRaccoonQrLogin,
   prepareRaccoonBody,
   raccoonHeaders,
   raccoonProvider,
   refreshRaccoonCredential,
   resetRaccoonIamConfirmCacheForTest,
   shouldRefreshRaccoonCredential,
+  startRaccoonQrLogin,
 } from '../src/providers/raccoon.ts'
 
 import {
@@ -1037,4 +1042,228 @@ test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型�
   assert.equal(aggregateAliasForBareModel('GLM-5.4'), 'glm-5-4')
   assert.equal(aggregateAliasForBareModel('Kimi-K3.1-Pro'), 'kimi-k3-1-pro')
   assert.equal(aggregateAliasForBareModel('MiniMax-M3.1-Flash'), 'minimax-m3-1-flash')
+})
+
+// ─────────────────── 8. 商汤 Raccoon 新版 IAM 扫码登录回归 ───────────────────
+
+test('🔴 raccoon：新版 IAM 扫码登录由服务端签发 qr-... 与 source=platform，避免微信扫码报二维码过期', async () => {
+  const calls: Array<{ url: string; method: string; body: string }> = []
+  const fakeFetch: typeof fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    calls.push({ url, method: init?.method ?? 'GET', body: String(init?.body ?? '') })
+    if (url === `${RACCOON_API_BASE}${RACCOON_IAM_PREFIX}/auth/mp/qrcode`) {
+      return jsonResponse({
+        code: 'OK',
+        message: 'success',
+        data: {
+          qrcode_code: 'qr-01a25f14-2b6b-767a-89b1-586d8785abe3',
+          scan_path: '/login/mp',
+          expires_in: 300,
+          poll_interval: 2,
+          status: 'pending',
+        },
+      })
+    }
+    return jsonResponse({ code: 'NOT_FOUND' }, 404)
+  }) as unknown as typeof fetch
+
+  const started = await startRaccoonQrLogin(new AbortController().signal, fakeFetch)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.method, 'POST')
+  assert.equal(started.code, 'qr-01a25f14-2b6b-767a-89b1-586d8785abe3')
+  assert.equal(started.expiresInSec, 300)
+  assert.equal(started.pollIntervalSec, 2)
+  assert.ok(started.qrSvg.includes('<svg'))
+
+  const parsedUrl = new URL(started.qrUrl)
+  assert.equal(parsedUrl.origin, RACCOON_API_BASE)
+  assert.equal(parsedUrl.pathname, '/login/mp')
+  assert.equal(parsedUrl.searchParams.get('code'), 'qr-01a25f14-2b6b-767a-89b1-586d8785abe3')
+  assert.equal(parsedUrl.searchParams.get('appname'), RACCOON_QR_APPNAME)
+  assert.equal(parsedUrl.searchParams.get('source'), 'platform')
+})
+
+test('🔴 raccoon：IAM 扫码轮询识别 pending / logging / AUTH_QRCODE_EXPIRED / canceled / success，并在 enrich 前先 iam/confirm', async () => {
+  resetRaccoonIamConfirmCacheForTest()
+  const expSec = Math.floor(Date.now() / 1000) + 30 * 86400
+  const iamJwt = makeUnsignedJwt({ sub: 'iam-sub-1', iss: 'https://xiaohuanxiong.com/iam', exp: expSec })
+  const qrCode = 'qr-01a25f14-test-poll-0001'
+
+  let step = 0
+  const pollUrls: string[] = []
+  const pollFetcher: typeof fetch = (async (input: RequestInfo | URL) => {
+    pollUrls.push(String(input))
+    step += 1
+    if (step === 1) return jsonResponse({ code: 'OK', data: { status: 'pending' } })
+    if (step === 2) return jsonResponse({ code: 'OK', data: { status: 'logging' } })
+    if (step === 3) return jsonResponse({ code: 'AUTH_QRCODE_EXPIRED', message: 'expired' }, 400)
+    if (step === 4) return jsonResponse({ code: 'OK', data: { status: 'canceled' } })
+    return jsonResponse({
+      code: 'OK',
+      data: { status: 'success', access_token: iamJwt, token_type: 'bearer' },
+    })
+  }) as unknown as typeof fetch
+
+  const sig = new AbortController().signal
+  assert.equal((await pollRaccoonQrLogin(qrCode, sig, pollFetcher)).status, 'pending')
+  assert.equal((await pollRaccoonQrLogin(qrCode, sig, pollFetcher)).status, 'logging')
+  assert.equal((await pollRaccoonQrLogin(qrCode, sig, pollFetcher)).status, 'expired')
+  assert.equal((await pollRaccoonQrLogin(qrCode, sig, pollFetcher)).status, 'canceled')
+  const ok = await pollRaccoonQrLogin(qrCode, sig, pollFetcher)
+  assert.equal(ok.status, 'success')
+  assert.ok(ok.credential !== undefined)
+  assert.equal(ok.credential.accessToken, iamJwt)
+  assert.equal(ok.credential.expiresAt, expSec * 1000)
+  assert.ok(pollUrls.every((u) => u === `${RACCOON_API_BASE}${RACCOON_IAM_PREFIX}/auth/mp/qrcode/login`))
+
+  // 登录后 enrichRaccoonCredential 必须先执行 /iam/confirm 再调用 /user_info 补齐真实 id 与昵称
+  const enrichSequence: string[] = []
+  const enrichFetcher: typeof fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input)
+    enrichSequence.push(url)
+    if (url.endsWith('/iam/confirm')) return jsonResponse({ code: 0, data: {} })
+    if (url.endsWith('/user_info')) {
+      return jsonResponse({
+        code: 0,
+        data: { id: '998877', name: '小浣熊测试号', phone: '13800001111', office_identity: 'org-1' },
+      })
+    }
+    return jsonResponse({ code: 404 }, 404)
+  }) as unknown as typeof fetch
+
+  const enriched = await enrichRaccoonCredential(ok.credential, sig, enrichFetcher)
+  assert.equal(enrichSequence[0], `${RACCOON_API_BASE}/api/web/auth/v1/iam/confirm`)
+  assert.equal(enrichSequence[1], `${RACCOON_API_BASE}/api/web/auth/v1/user_info`)
+  assert.equal(enriched.uid, '998877')
+  assert.equal(enriched.nickname, '小浣熊测试号')
+  assert.equal(enriched.extras['orgCode'], 'org-1')
+})
+
+test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同日去重自动签到并回写余额，纯 csk_ 静默跳过', async () => {
+  const { runScheduledProviderCheckins } = await import('../src/index.ts')
+  const { cstDay } = await import('../src/upstream/travel.ts')
+  resetRaccoonIamConfirmCacheForTest()
+
+  const now = Date.now()
+  const today = cstDay(now)
+  const expSec = Math.floor(now / 1000) + 86400
+  const raccoonJwt = makeUnsignedJwt({ sub: 'rc-cron-1', exp: expSec })
+  const croliJwt = makeUnsignedJwt({ sub: 'user_croli_cron', exp: expSec })
+
+  const creds = new Map<string, unknown>([
+    ['raccoon:rc1', raccoonProvider.parseCredential({ access_token: raccoonJwt, user_id: 'rc1' })],
+    ['raccoon:rc_done', raccoonProvider.parseCredential({ access_token: raccoonJwt, user_id: 'rc_done' })],
+    ['croli:cr1', {
+      provider: 'croli',
+      uid: 'cr1',
+      accessToken: croliJwt,
+      refreshToken: 'rt_1',
+      expiresAt: expSec * 1000,
+      nickname: 'Croli Cron',
+      extras: { clerkJwt: croliJwt },
+    }],
+    ['croli:cr_csk_only', {
+      provider: 'croli',
+      uid: 'cr_csk_only',
+      accessToken: 'csk_pure_gateway_key_123456',
+      refreshToken: '',
+      expiresAt: 0,
+      nickname: 'Croli CSK Only',
+      extras: { gatewayKey: 'csk_pure_gateway_key_123456' },
+    }],
+  ])
+
+  const checkedUids: string[] = []
+  const balancedUids: Array<{ uid: string; credits: number }> = []
+  const fakePool = {
+    async getCredential(uid: string) { return creds.get(uid) },
+    async putCredential(uid: string, c: unknown) { creds.set(uid, c) },
+    async noteCheckinDone(uid: string) { checkedUids.push(uid) },
+    async noteSuccess() {},
+    async updateBalance(uid: string, _at: number, b: { credits: number }) {
+      balancedUids.push({ uid, credits: b.credits })
+    },
+    async clearHardIfRecovered() {},
+  }
+
+  const fakeAccounts = [
+    { uid: 'buddy-u1', provider: 'buddy', realm: 'cn', disabled: false, lastCheckinDay: '' },
+    { uid: 'raccoon:rc1', provider: 'raccoon', realm: 'cn', disabled: false, lastCheckinDay: '' },
+    { uid: 'raccoon:rc_done', provider: 'raccoon', realm: 'cn', disabled: false, lastCheckinDay: today },
+    { uid: 'croli:cr1', provider: 'croli', realm: 'cn', disabled: false, lastCheckinDay: '' },
+    { uid: 'croli:cr_csk_only', provider: 'croli', realm: 'cn', disabled: false, lastCheckinDay: '' },
+  ]
+
+  let croliCheckedIn = false
+  let croliEventReported = false
+  const hitUrls: string[] = []
+  await withMockFetch((async (input: RequestInfo | URL) => {
+    const url = String(input)
+    hitUrls.push(url)
+    // Raccoon 签到与余额
+    if (url.includes('/api/web/office/v3/setting_info')) {
+      return jsonResponse({ code: 0, data: {} })
+    }
+    if (url.includes('/api/web/points/v2/bills')) {
+      return jsonResponse({ code: 0, data: { bills: [{ biz_type: 'daily_grant', points: 300, created_at: Math.floor(now / 1000) }] } })
+    }
+    if (url.includes('/api/web/points/v1/balance')) {
+      return jsonResponse({ code: 0, data: { available_points: 3300, daily_points: 300 } })
+    }
+    // Croli 签到（+100）+ 首聊奖励（+200）+ 余额
+    if (url.includes('/credits/v1/ops/home')) {
+      return jsonResponse({
+        data: {
+          enabled: true,
+          programs: [{
+            status: 'active',
+            tasks: [
+              { id: 't-checkin', key: 'daily-checkin', status: croliCheckedIn ? 'claimed' : 'available' },
+              {
+                id: 't-chat',
+                key: 'daily-first-chat',
+                periodKey: today,
+                status: croliEventReported ? 'claimable' : 'available',
+                milestones: [{ index: 0, status: croliEventReported ? 'claimable' : 'pending' }],
+              },
+            ],
+          }],
+        },
+      })
+    }
+    if (url.includes('/credits/v1/ops/checkin')) {
+      croliCheckedIn = true
+      return jsonResponse({ data: { creditsAwarded: 100 } })
+    }
+    if (url.includes('/credits/v1/ops/events')) {
+      croliEventReported = true
+      return jsonResponse({ data: { ok: true } })
+    }
+    if (url.includes('/credits/v1/ops/tasks/t-chat/claim')) {
+      return jsonResponse({ data: { creditsAwarded: 200 } })
+    }
+    if (url.includes('/credits/v1/account/balance')) {
+      return jsonResponse({ balance: 1300 })
+    }
+    return jsonResponse({ code: 0, data: {} })
+  }) as unknown as typeof fetch, async () => {
+    const summary = await runScheduledProviderCheckins(
+      {} as never,
+      now,
+      fakeAccounts as never,
+      fakePool as never,
+    )
+    assert.equal(summary.checked, 2, '商汤 rc1 与 Croli cr1 均应自动完成签到')
+    assert.equal(summary.skipped, 2, '今日已签的 rc_done 与纯 csk_ 应静默跳过')
+    assert.equal(summary.failed, 0)
+  })
+
+  assert.deepEqual(checkedUids, ['raccoon:rc1', 'croli:cr1'])
+  assert.deepEqual(balancedUids, [
+    { uid: 'raccoon:rc1', credits: 3300 },
+    { uid: 'croli:cr1', credits: 1300 },
+  ])
+  assert.ok(hitUrls.some((u) => u.includes('/api/web/office/v3/setting_info')))
+  assert.ok(hitUrls.some((u) => u.includes('/credits/v1/ops/checkin')))
+  assert.ok(hitUrls.some((u) => u.includes('/credits/v1/ops/tasks/t-chat/claim')))
 })

@@ -81,7 +81,7 @@ const CLINE_DEVICE_MIN_INTERVAL_MS = 1_000
  */
 const CLINE_LOGIN_SESSION_GRACE_MS = 60_000
 import type { AccountState } from './pool/state.js'
-import type { ProviderModel } from './providers/types.js'
+import type { Provider, ProviderModel } from './providers/types.js'
 import { isRefreshRevokedError, type LoginCredential } from './upstream/auth.js'
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
 import { anthropicErrorJson, handleMessages, handleMessagesCountTokens } from './gateway/messages.js'
@@ -2108,8 +2108,11 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // ⚠️ 会话存 `cn` 分片：raccoon 的凭据不带 `extras.realm`，
     // 与 buddy 同属国内分片（见 `realmForProvider`）。
     if (providerId === 'raccoon') {
-      const { beginRaccoonQrLogin } = await import('./providers/raccoon.js')
-      const started = beginRaccoonQrLogin()
+      const { startRaccoonQrLogin } = await import('./providers/raccoon.js')
+      const started = await startRaccoonQrLogin(AbortSignal.timeout(15_000))
+      const expiresInMs = started.expiresInSec !== undefined
+        ? started.expiresInSec * 1000
+        : RACCOON_LOGIN_STATE_TTL_MS
       const state = crypto.randomUUID()
       await pool.saveLoginSession(
         state,
@@ -2117,11 +2120,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           provider: 'raccoon',
           kind: 'raccoon',
           realm: loginRealm,
-          // ⚠️ 存 `qrcode_code`：轮询时必须原样回传，丢了就再也查不到这个会话
+          // ⚠️ 存服务端签发的 `qrcode_code`（`qr-...`）：轮询时原样回传
           qrCode: started.code,
           createdAt: Date.now(),
         },
-        Date.now() + RACCOON_LOGIN_STATE_TTL_MS,
+        // 会话存储多留 30 秒宽限，避免服务端刚好过期时先被本地删掉会话导致前端看不到明确过期文案
+        Date.now() + expiresInMs + 30_000,
       )
       return json({
         ok: true,
@@ -2131,7 +2135,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         qrSvg: started.qrSvg,
         qrUrl: started.qrUrl,
         realm: loginRealm,
-        expiresInMs: RACCOON_LOGIN_STATE_TTL_MS,
+        expiresInMs,
       })
     }
     // ── cline：WorkOS 设备码（**用户码**式，不是扫码也不是回跳） ──
@@ -2450,11 +2454,140 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         )
       }
     }
+    // ── croli（鳄鱼头）：Clerk OAuth 2.0 + PKCE（支持未注册用户在授权页直接注册 + 粘贴回调 URL/code） ──
+    if (providerId === 'croli') {
+      const { startCroliOAuthLogin } = await import('./providers/croli.js')
+      try {
+        const started = await startCroliOAuthLogin()
+        const state = crypto.randomUUID()
+        const ttlMs = 10 * 60 * 1000
+        await pool.saveLoginSession(
+          state,
+          {
+            provider: 'croli',
+            kind: 'croli-oauth',
+            realm: loginRealm,
+            verifier: started.verifier,
+            redirectUri: started.redirectUri,
+            clientId: started.clientId,
+            expectedState: started.state,
+            createdAt: Date.now(),
+          },
+          Date.now() + ttlMs,
+        )
+        return json({
+          ok: true,
+          provider: 'croli',
+          state,
+          authUrl: started.url,
+          callbackMode: 'paste',
+          realm: loginRealm,
+          expiresInMs: ttlMs,
+        })
+      } catch (error) {
+        return jsonError(502, error instanceof Error ? error.message : String(error), 'login_start_failed')
+      }
+    }
+    // ── doubaowork（字节豆包工作 / 小豆）：纯 HTTP 扫码登录 ──
+    if (providerId === 'doubaowork') {
+      const { startDoubaoWorkQrLogin } = await import('./providers/doubaowork.js')
+      try {
+        const started = await startDoubaoWorkQrLogin(AbortSignal.timeout(20_000))
+        const now = Date.now()
+        const expiresInMs = Math.max(60_000, Math.min(10 * 60_000, started.expireTime - now))
+        const state = crypto.randomUUID()
+        await pool.saveLoginSession(
+          state,
+          {
+            provider: 'doubaowork',
+            kind: 'doubaowork-qr',
+            realm: loginRealm,
+            token: started.token,
+            cookies: started.cookies,
+            createdAt: now,
+          },
+          now + expiresInMs + 30_000,
+        )
+        return json({
+          ok: true,
+          provider: 'doubaowork',
+          state,
+          qrImageUrl: started.qrcode,
+          ...(started.qrcodeIndexUrl ? { qrUrl: started.qrcodeIndexUrl } : {}),
+          realm: loginRealm,
+          expiresInMs,
+        })
+      } catch (error) {
+        return jsonError(502, error instanceof Error ? error.message : String(error), 'login_start_failed')
+      }
+    }
     return jsonError(
       501,
       `供应商「${providerId}」不支持从本服务发起登录（${providerId === DEFAULT_PROVIDER ? '请用 /admin/login/start' : '请粘贴凭据导入'}）`,
       'login_unsupported',
     )
+  }
+
+  // ── croli Clerk OAuth 第 2 步：提交回调 URL 或授权码 code（自动 bootstrap 开户） ──
+  if (path === '/admin/providers/login/croli/complete' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      state?: string
+      callbackInput?: string
+      realm?: string
+    }
+    const state = typeof body.state === 'string' ? body.state.trim() : ''
+    const callbackInput = typeof body.callbackInput === 'string' ? body.callbackInput.trim() : ''
+    if (state === '' || callbackInput === '') {
+      return jsonError(400, '请提供登录会话 state 与回调链接（或授权码 code）', 'invalid_croli_callback')
+    }
+    const now = Date.now()
+    const saved = await findLoginSession(env, state)
+    if (saved === undefined || saved.payload['kind'] !== 'croli-oauth') {
+      return jsonError(404, '登录会话不存在或已过期，请重新发起 Croli 授权登录', 'session_not_found')
+    }
+    const verifier = sessionString(saved.payload, 'verifier')
+    const redirectUri = sessionString(saved.payload, 'redirectUri')
+    const clientId = sessionString(saved.payload, 'clientId')
+    const expectedState = sessionString(saved.payload, 'expectedState')
+    try {
+      const { completeCroliOAuthLogin, croliProvider } = await import('./providers/croli.js')
+      const credential = await completeCroliOAuthLogin(
+        {
+          callbackInput,
+          verifier,
+          ...(expectedState ? { state: expectedState } : {}),
+          ...(redirectUri ? { redirectUri } : {}),
+          ...(clientId ? { clientId } : {}),
+        },
+        AbortSignal.timeout(20_000),
+      )
+      // 新注册账号自动触发 404 → /credits/v1/account/bootstrap 开户并同步初始余额（非致命）
+      const initialBalance = await croliProvider
+        .balance!(credential, AbortSignal.timeout(15_000))
+        .catch(() => undefined)
+      const persisted = await persistProviderCredential(env, credential, now)
+      await saved.pool.removeLoginSession(state)
+      if (initialBalance !== undefined && typeof persisted['uid'] === 'string') {
+        const targetRealm = typeof persisted['realm'] === 'string' ? persisted['realm'] : 'cn'
+        await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(targetRealm))
+          .updateBalance(persisted['uid'], now, {
+            credits: initialBalance.total,
+            expiring: initialBalance.expiring,
+            earliestExpiry: initialBalance.earliestExpiry,
+          })
+          .catch(() => {})
+      }
+      return json({
+        ...persisted,
+        ...(initialBalance !== undefined ? { credits: initialBalance.total } : {}),
+      })
+    } catch (error) {
+      return jsonError(
+        400,
+        error instanceof Error ? error.message : String(error),
+        'croli_oauth_complete_failed',
+      )
+    }
   }
 
   // ── loomy 短信登录第 2 步：提交验证码 ──
@@ -2713,20 +2846,76 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ...(auth.nickname === undefined ? {} : { nickname: auth.nickname }),
         })
       }
-      // ── raccoon：微信扫码（二维码由本服务渲染，用户扫完即完成） ──
+      // ── doubaowork（豆包工作 / 小豆）：纯 HTTP 扫码轮询 ──
+      if (saved.payload['kind'] === 'doubaowork-qr') {
+        const { pollDoubaoWorkQrLogin } = await import('./providers/doubaowork.js')
+        const qrToken = sessionString(saved.payload, 'token')
+        if (qrToken === '') {
+          return json({ done: false, status: 'failed', message: '登录会话缺少豆包扫码 token，请重新发起' })
+        }
+        const rawCookies = saved.payload['cookies']
+        const cookies: Record<string, string> =
+          rawCookies !== null && typeof rawCookies === 'object' && !Array.isArray(rawCookies)
+            ? Object.fromEntries(
+              Object.entries(rawCookies as Record<string, unknown>)
+                .filter(([, v]) => typeof v === 'string')
+                .map(([k, v]) => [k, v as string]),
+            )
+            : {}
+        try {
+          const polled = await pollDoubaoWorkQrLogin({ token: qrToken, cookies }, AbortSignal.timeout(20_000))
+          if (polled.status === 'confirmed' && polled.credential !== undefined) {
+            const persisted = await persistProviderCredential(env, polled.credential, now)
+            await saved.pool.removeLoginSession(state)
+            return json(persisted)
+          }
+          if (polled.status === 'expired') {
+            await saved.pool.removeLoginSession(state)
+            return json({ done: false, status: 'failed', message: '豆包二维码已过期，请重新发起扫码登录' })
+          }
+          if (polled.status === 'cancelled') {
+            await saved.pool.removeLoginSession(state)
+            return json({ done: false, status: 'canceled', message: '已在手机端取消授权，请重新发起' })
+          }
+          await saved.pool.saveLoginSession(
+            state,
+            { ...saved.payload, cookies: polled.cookies },
+            now + 5 * 60_000,
+          )
+          return json({
+            done: false,
+            status: polled.status,
+            message: polled.status === 'scanned' ? '已扫码，请在豆包 App 中确认登录…' : '等待扫码…',
+          })
+        } catch {
+          return json({ done: false, status: 'waiting', message: '等待扫码…' })
+        }
+      }
+      // ── raccoon：新版 IAM 微信扫码（服务端签发 qr-...，扫码后激活 IAM 会话并补全 user_info） ──
       if (saved.payload['kind'] === 'raccoon') {
-        const { pollRaccoonQrLogin } = await import('./providers/raccoon.js')
+        const { enrichRaccoonCredential, pollRaccoonQrLogin } = await import('./providers/raccoon.js')
         const qrCode = saved.payload['qrCode']
         if (typeof qrCode !== 'string' || qrCode === '') {
           return json({ done: false, status: 'failed', message: '登录会话缺少 qrcode_code，请重新发起' })
         }
         const polled = await pollRaccoonQrLogin(qrCode, AbortSignal.timeout(20_000))
-        // `success` 才带凭据；其余状态如实回传，面板据此显示「等待扫码 / 已扫码待确认 / 已取消」
+        // `success` 才带凭据；先执行 IAM confirm + user_info 补齐真实 user_id/昵称，再落库
         if (polled.status === 'success' && polled.credential !== undefined) {
-          return json(await persistProviderCredential(env, polled.credential, now))
+          const enriched = await enrichRaccoonCredential(polled.credential, AbortSignal.timeout(15_000))
+          const savedResult = await persistProviderCredential(env, enriched, now)
+          await saved.pool.removeLoginSession(state)
+          return json(savedResult)
+        }
+        if (polled.status === 'expired') {
+          await saved.pool.removeLoginSession(state)
+          return json({ done: false, status: 'failed', message: '二维码已过期，请重新发起扫码登录' })
         }
         if (polled.status === 'canceled') {
+          await saved.pool.removeLoginSession(state)
           return json({ done: false, status: 'canceled', message: '用户已取消授权，请重新发起' })
+        }
+        if (polled.status === 'logging') {
+          return json({ done: false, status: 'logging', message: '已扫码，请在微信中确认登录…' })
         }
         return json({ done: false, status: polled.status, message: '等待扫码…' })
       }
@@ -6533,9 +6722,12 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
     for (const account of accounts) {
       if (account.disabled || account.needsRelogin === true) continue
       const isBuddy = (account.provider ?? DEFAULT_PROVIDER) === DEFAULT_PROVIDER
-      // 只有 Buddy 账号支持完整的成长与对话任务；其余账号若遇 growth 自动降级为 daily 签到
-      const planToRun = activeJob.plan === 'growth' && !isBuddy ? 'daily' : activeJob.plan
-      const includeRealChat = isBuddy ? (activeJob.includeRealChat ?? false) : false
+      // 非 Buddy 账号（商汤 / Croli / Qoder / CodeArts / Loomy / Meoo 等）改由下方
+      // `runScheduledProviderCheckins` 调用各自原生的 `provider.checkin()`，
+      // 绝不误送进只认 WorkBuddy 腾讯接口的 TaskRunnerDO。
+      if (!isBuddy) continue
+      const planToRun = activeJob.plan
+      const includeRealChat = activeJob.includeRealChat ?? false
 
       // 国内每日签到任务支持 08:00–10:00 确定性随机错峰排程（`jitter.ts`）；01:00/03:00 growth 保持整点执行
       let delayMs = 0
@@ -6579,6 +6771,14 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
         console.error(`[cron] 账号 ${account.uid} 入队失败：`, error instanceof Error ? error.message : String(error))
       }
     }
+
+    // 所有支持签到的非 Buddy 渠道（商汤 Raccoon +300、Croli +300、Qoder、CodeArts、Loomy、Meoo 等）
+    // 默认每日自动签到（按 UTC+8 同日去重，401 自动续期重签，签后顺手回写余额快照）。
+    try {
+      await runScheduledProviderCheckins(env, now, accounts, stub)
+    } catch (error) {
+      console.error('[cron] 多供应商每日自动签到整体失败：', error instanceof Error ? error.message : String(error))
+    }
   }
 
   // 国际版（workbuddy.ai）每日活跃打卡：只在国际签到时点（9/21）跑，当天已成功的跳过。
@@ -6590,6 +6790,98 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
       console.error('[cron] 国际版活跃打卡扇出失败：', error instanceof Error ? error.message : String(error))
     }
   }
+}
+
+/**
+ * 为所有声明支持签到（`capabilities.checkin === true`）的非 Buddy 供应商执行默认每日自动签到
+ *（包括商汤 Raccoon、Croli、Qoder、CodeArts、Loomy、Meoo、DoubaoWork 等）。
+ *
+ * - 按北京时间自然日 `cstDay(now)` 去重：当日已成功签到过直接跳过；
+ * - 遇到 401 且供应商支持 `refresh` 且凭据含 `refreshToken` 时，自动续期写回后再重签一次；
+ * - 签到成功后记录 `noteCheckinDone` / `noteSuccess`，并顺手拉一次 `provider.balance()` 回写积分快照。
+ */
+export async function runScheduledProviderCheckins(
+  env: Env,
+  now: number,
+  accounts: readonly AccountState[],
+  pool: DurableObjectStub<AccountPoolDO>,
+): Promise<{ checked: number; skipped: number; failed: number }> {
+  const today = cstDay(now)
+  let checked = 0
+  let skipped = 0
+  let failed = 0
+
+  for (const account of accounts) {
+    if (account.disabled || account.needsRelogin === true) continue
+    const providerId = account.provider ?? DEFAULT_PROVIDER
+    if (providerId === DEFAULT_PROVIDER || isIntlWorkbuddy(account)) continue
+
+    const provider = findProvider(providerId)
+    if (provider === undefined || !provider.capabilities.checkin || provider.checkin === undefined) {
+      continue
+    }
+    if (account.lastCheckinDay === today) {
+      skipped += 1
+      continue
+    }
+
+    let credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+    if (credential === undefined) continue
+
+    // Croli 纯 csk_ 网关 Key 无 Clerk JWT 无法调积分中心，静默跳过避免每轮刷无效报错
+    if (providerId === 'croli' && !credential.extras['clerkJwt'] && !credential.accessToken.startsWith('eyJ')) {
+      skipped += 1
+      continue
+    }
+
+    try {
+      let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
+      try {
+        result = await provider.checkin(credential, AbortSignal.timeout(30_000))
+      } catch (err) {
+        const isAuthFail = err instanceof ProviderError && (err.httpStatus === 401 || err.httpStatus === 403)
+        if (isAuthFail && provider.refresh !== undefined && credential.refreshToken !== '') {
+          credential = await provider.refresh(credential, AbortSignal.timeout(20_000))
+          await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+          result = await provider.checkin(credential, AbortSignal.timeout(30_000))
+        } else {
+          throw err
+        }
+      }
+
+      if (result.alreadyDone || result.gained >= 0) {
+        const at = Date.now()
+        await pool.noteCheckinDone(account.uid, at).catch(() => {})
+        await pool.noteSuccess(account.uid, at).catch(() => {})
+        checked += 1
+        console.log(
+          `[cron:checkin:${providerId}] ${account.uid} 签到完成`
+            + ` gained=${result.gained} alreadyDone=${result.alreadyDone} detail=${result.detail}`,
+        )
+        // 签到后顺手刷新余额并落入 SQLite 积分快照账本（失败不影响签到结果）
+        if (provider.capabilities.balance && provider.balance !== undefined) {
+          try {
+            const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
+            await pool.updateBalance(account.uid, at, {
+              credits: bal.total,
+              expiring: bal.expiring,
+              earliestExpiry: bal.earliestExpiry,
+            })
+            await pool.clearHardIfRecovered(account.uid, bal.total, at).catch(() => {})
+          } catch {
+            // 余额刷新失败不回滚已完成的签到记录
+          }
+        }
+      }
+    } catch (error) {
+      failed += 1
+      console.warn(
+        `[cron:checkin:${providerId}] ${account.uid} 自动签到失败：`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+  return { checked, skipped, failed }
 }
 
 /** 给 global 分片里今天还没打卡的 workbuddy 账号入队 `intlDaily`。 */

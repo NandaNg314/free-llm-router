@@ -53,8 +53,12 @@ import { renderQrSvg } from './raccoon-qr.js'
 /** API 基址。 */
 export const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
 
-/** 认证端点前缀。 */
+/** 认证端点前缀（业务侧）。 */
 export const RACCOON_AUTH_PREFIX = '/api/web/auth/v1'
+/** IAM 认证端点前缀（新版扫码登录 /auth/mp/qrcode 与 /auth/mp/qrcode/login）。 */
+export const RACCOON_IAM_PREFIX = '/api/iam/v1'
+/** 新版二维码 URL 携带的默认品牌名（对齐 xiaohuanxiong.com 官网前端）。 */
+export const RACCOON_QR_APPNAME = '商汤小浣熊'
 /** 推理与模型目录前缀。 */
 export const RACCOON_LLM_PREFIX = '/api/web/llm/v2'
 /** 积分余额端点前缀（v1）。 */
@@ -113,6 +117,7 @@ export const RACCOON_QR_STATUS = {
   pending: 'pending',
   logging: 'logging',
   canceled: 'canceled',
+  expired: 'expired',
   success: 'success',
 } as const
 
@@ -1488,20 +1493,21 @@ export interface RaccoonQrPollResult {
 
 /** 一次「发起扫码登录」的结果：面板拿它渲染二维码。 */
 export interface RaccoonQrLoginStart {
-  /** 服务端认这个 code；轮询时原样回传（**本地自造，非服务端下发**）。 */
+  /** 服务端签发的 `qrcode_code`（新版为 `qr-...`）；轮询时原样回传。 */
   code: string
-  /** 二维码**承载的内容** —— 微信扫码后打开的公开登录页。 */
+  /** 二维码**承载的内容** —— 微信扫码后打开的公开登录页（含 `source=platform`）。 */
   qrUrl: string
   /** 内联 SVG 字符串（面板把它插进 DOM 即可，无需前端 QR 逻辑）。 */
   qrSvg: string
+  /** 二维码有效期（秒，来自服务端 `expires_in`，缺省 300）。 */
+  expiresInSec?: number
+  /** 建议轮询间隔（秒，来自服务端 `poll_interval`，缺省 2）。 */
+  pollIntervalSec?: number
 }
 
 /**
- * 发起一次扫码登录：生成 code、拼出二维码内容、并就地渲染成 SVG。
- *
- * ⚠️ **不碰网络、不碰凭据** —— 纯本地计算，故可离线单测，
- * 也不会因误调接口消耗用户凭据。真正的登录状态由
- * {@link pollRaccoonQrLogin} 轮询得到。
+ * 纯本地构造一份占位扫码对象（仅保留向后兼容与离线单测；
+ * 线上真实登录请务必调用 {@link startRaccoonQrLogin} 向 IAM 服务端申请有效二维码）。
  */
 export function beginRaccoonQrLogin(): RaccoonQrLoginStart {
   const code = generateQrCode()
@@ -1510,11 +1516,96 @@ export function beginRaccoonQrLogin(): RaccoonQrLoginStart {
 }
 
 /**
- * 生成一个扫码用的 `qrcode_code`（32 位小写 hex = 16 字节随机）。
+ * 发起新版商汤 IAM 微信扫码登录：调用 `POST /api/iam/v1/auth/mp/qrcode`
+ * 申请服务端签发的 `qrcode_code`（`qr-...`）与 `scan_path`，拼装带
+ * `source=platform` 的扫码链接并渲染为内联 SVG。
  *
- * 依据客户端 `CryptoJS.lib.WordArray.random(16)`
- * （`src/raccoon-oauth.ts:111-118`）。
- * ⚠️ **任意自造值都被服务端接受**（见文件头第 1 条），这是本方案成立的前提。
+ * 商汤官网已下线客户端自造 32 位 hex 码模式，未在 IAM 服务端登记的 `code`
+ * 被微信扫码后会直接提示「二维码已过期」；必须先由本接口向服务端创建会话。
+ */
+export async function startRaccoonQrLogin(
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<RaccoonQrLoginStart> {
+  let response: Response
+  try {
+    response = await fetcher(`${RACCOON_API_BASE}${RACCOON_IAM_PREFIX}/auth/mp/qrcode`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'Accept-Language': 'zh',
+      },
+      body: '{}',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+    })
+  } catch (error) {
+    throw new ProviderError({
+      provider: 'raccoon',
+      message: `创建商汤扫码登录会话失败：${error instanceof Error ? error.message : String(error)}`,
+      retryable: true,
+    })
+  }
+
+  let parsed: unknown
+  try {
+    parsed = await response.json()
+  } catch {
+    throw new ProviderError({
+      provider: 'raccoon',
+      httpStatus: response.status,
+      message: `商汤创建二维码响应不是 JSON（HTTP ${response.status}）`,
+      retryable: response.status >= 500 || response.status === 429,
+    })
+  }
+
+  const root = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : {}
+  const data = typeof root.data === 'object' && root.data !== null && !Array.isArray(root.data)
+    ? root.data as Record<string, unknown>
+    : undefined
+  const codeStr = typeof root.code === 'string' ? root.code : ''
+  const qrCode = typeof data?.qrcode_code === 'string' ? data.qrcode_code.trim() : ''
+  const scanPath = typeof data?.scan_path === 'string' ? data.scan_path.trim() : '/login/mp'
+
+  if (!response.ok || codeStr !== 'OK' || qrCode === '') {
+    const msg = typeof root.message === 'string' && root.message.trim().length > 0
+      ? root.message.trim()
+      : `HTTP ${response.status}`
+    throw new ProviderError({
+      provider: 'raccoon',
+      httpStatus: response.status,
+      message: `创建商汤扫码二维码失败（code=${codeStr || response.status}）：${msg}`,
+      retryable: response.status >= 500 || response.status === 429,
+    })
+  }
+
+  const rawExpires = Number(data?.expires_in)
+  const expiresInSec = Number.isFinite(rawExpires) && rawExpires > 0 && rawExpires <= 3600
+    ? Math.trunc(rawExpires)
+    : 300
+  const rawPoll = Number(data?.poll_interval)
+  const pollIntervalSec = Number.isFinite(rawPoll) && rawPoll > 0 && rawPoll <= 60
+    ? Math.trunc(rawPoll)
+    : 2
+
+  const qrUrl = buildQrLoginUrl(qrCode, {
+    scanPath,
+    appname: RACCOON_QR_APPNAME,
+    source: 'platform',
+  })
+  return {
+    code: qrCode,
+    qrUrl,
+    qrSvg: renderQrSvg(qrUrl),
+    expiresInSec,
+    pollIntervalSec,
+  }
+}
+
+/**
+ * 生成一个扫码用的 32 位小写 hex 随机码（仅用于旧模式离线测试兼容）。
  */
 export function generateQrCode(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -1524,37 +1615,42 @@ export function generateQrCode(): string {
 }
 
 /**
- * 构造二维码承载的微信登录页 URL。
- *
- * 依据客户端：`` `${base}/login/mp?code=${code}&appname=商汤小浣熊官网` ``
- * （`src/raccoon-oauth.ts:120-130`）。这是一个**公开页面**，扫码后在微信内
- * 完成授权，服务端据此把该 code 置为 `success`，我们轮询取回 token。
+ * 构造二维码承载的微信登录页 URL（严格对齐官网前端：`scan_path` + `code` + `appname` + `source=platform`）。
  */
-export function buildQrLoginUrl(code: string): string {
-  const params = new URLSearchParams({ code, appname: '商汤小浣熊官网' })
-  return `${RACCOON_API_BASE}/login/mp?${params.toString()}`
+export function buildQrLoginUrl(
+  code: string,
+  opts: { scanPath?: string; appname?: string; source?: string } = {},
+): string {
+  const rawPath = (opts.scanPath ?? '/login/mp').trim()
+  const safePath = rawPath.startsWith('/') && !rawPath.startsWith('//') && !/[\\\s#]/.test(rawPath)
+    ? rawPath
+    : '/login/mp'
+  const url = new URL(safePath, RACCOON_API_BASE)
+  url.search = ''
+  url.searchParams.set('code', code)
+  url.searchParams.set('appname', opts.appname ?? RACCOON_QR_APPNAME)
+  url.searchParams.set('source', opts.source ?? 'platform')
+  return url.href
 }
 
 /**
  * 轮询一次扫码登录状态。
  *
- * ⚠️ **任何异常都降级为 `pending`**（网络抖动、响应畸形、未知 status）：
- * 轮询是 2 秒一次的循环，偶发失败不应中断整个登录流程；而把未知状态
- * 误判成 `success` 会让流程拿到空 token 后卡死，误判成 `canceled` 则会让
- * 用户正在扫码的二维码被无故刷新（`src/raccoon-oauth.ts:132-139`）。
+ * - 新版 IAM 签发码（`code.startsWith('qr-')`）：调用 `POST /api/iam/v1/auth/mp/qrcode/login`，
+ *   识别 `AUTH_QRCODE_EXPIRED` → `expired` 及 `pending`/`logging`/`canceled`/`success`；
+ * - 历史 32 位 hex 码：保持回退调用旧端点 `POST /api/web/auth/v1/login_with_qrcode_code`。
  *
- * ⚠️ `fetcher` 显式注入（缺省全局 `fetch`）：本函数的**唯一**用途是网络轮询，
- * 单测必须能在**不打真实上游**的前提下锁死「哪种响应算哪种状态」——
- * 这个仓库的其它 provider 也是这个口径（注入 `signal` + 在测试里替换
- * `globalThis.fetch`，见 `tests/verify.test.ts:81-95`）。
- * ⚠️ **绝不能用真实凭据调 `/refresh` 验证任何东西** —— raccoon 的
- * `refresh_token` 是**一次性轮换**的，调一次就作废（本仓库已因此丢过两次账号）。
+ * 网络抖动或畸形响应降级为 `pending`，避免单次网络波动中断扫码流程。
  */
 export async function pollRaccoonQrLogin(
   code: string,
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
 ): Promise<RaccoonQrPollResult> {
+  if (code.startsWith('qr-')) {
+    return pollRaccoonIamQrLogin(code, signal, fetcher)
+  }
+
   let envelope: RaccoonEnvelope
   try {
     const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/login_with_qrcode_code`, {
@@ -1580,12 +1676,73 @@ export async function pollRaccoonQrLogin(
   if (status === RACCOON_QR_STATUS.success) {
     const accessToken = typeof envelope.data.access_token === 'string' ? envelope.data.access_token : ''
     const refreshToken = typeof envelope.data.refresh_token === 'string' ? envelope.data.refresh_token : ''
-    // ⚠️ 缺 token 的 success 视为**未完成**：否则会产出空凭据并让流程卡死
     if (accessToken === '') return { status: RACCOON_QR_STATUS.pending }
-    // ⚠️ 服务端不返回 user_id，故先靠 JWT 填 uid；
-    // 调用方可随后用 /user_info 补 user_id/phone 并写回凭据。
     const expMs = decodeJwtExpMs(accessToken)
     const officeIdentity = typeof envelope.data.office_identity === 'string' ? envelope.data.office_identity : ''
+    return {
+      status: RACCOON_QR_STATUS.success,
+      credential: parseCredential({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        ...(expMs === undefined ? {} : { expires_at: String(expMs) }),
+        ...(officeIdentity === '' ? {} : { office_identity: officeIdentity }),
+      }),
+    }
+  }
+  return { status: RACCOON_QR_STATUS.pending }
+}
+
+/** 轮询新版商汤 IAM 扫码状态（`POST /api/iam/v1/auth/mp/qrcode/login`）。 */
+async function pollRaccoonIamQrLogin(
+  code: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch,
+): Promise<RaccoonQrPollResult> {
+  let response: Response
+  let parsed: unknown
+  try {
+    response = await fetcher(`${RACCOON_API_BASE}${RACCOON_IAM_PREFIX}/auth/mp/qrcode/login`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'Accept-Language': 'zh',
+      },
+      body: JSON.stringify({ qrcode_code: code }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+    })
+    parsed = await response.json()
+  } catch {
+    return { status: RACCOON_QR_STATUS.pending }
+  }
+
+  const root = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : {}
+  const codeStr = typeof root.code === 'string' ? root.code : ''
+  if (codeStr === 'AUTH_QRCODE_EXPIRED') {
+    return { status: RACCOON_QR_STATUS.expired }
+  }
+
+  const data = typeof root.data === 'object' && root.data !== null && !Array.isArray(root.data)
+    ? root.data as Record<string, unknown>
+    : undefined
+  if (!response.ok || codeStr !== 'OK' || data === undefined) {
+    return { status: RACCOON_QR_STATUS.pending }
+  }
+
+  const status = typeof data.status === 'string' ? data.status : ''
+  if (status === RACCOON_QR_STATUS.canceled) return { status: RACCOON_QR_STATUS.canceled }
+  if (status === RACCOON_QR_STATUS.expired) return { status: RACCOON_QR_STATUS.expired }
+  if (status === RACCOON_QR_STATUS.logging) {
+    return { status: RACCOON_QR_STATUS.logging }
+  }
+  if (status === RACCOON_QR_STATUS.success) {
+    const accessToken = typeof data.access_token === 'string' ? data.access_token.trim() : ''
+    const refreshToken = typeof data.refresh_token === 'string' ? data.refresh_token.trim() : ''
+    if (accessToken === '') return { status: RACCOON_QR_STATUS.pending }
+    const expMs = decodeJwtExpMs(accessToken)
+    const officeIdentity = typeof data.office_identity === 'string' ? data.office_identity.trim() : ''
     return {
       status: RACCOON_QR_STATUS.success,
       credential: parseCredential({
@@ -1617,30 +1774,41 @@ export async function enrichRaccoonCredential(
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
 ): Promise<ProviderCredential> {
-  let response: Response
-  try {
-    response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/user_info`, {
-      method: 'GET',
-      headers: raccoonHeaders(credential),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
-    })
-  } catch {
+  // IAM 签发的新 JWT 访问业务侧 `/user_info` 前必须先幂等完成 `/iam/confirm`，否则可能回 200901。
+  await ensureRaccoonIamConfirm(credential, signal, { fetcher })
+
+  const fetchUserInfo = async (): Promise<{ ok: boolean; status: number; envelope: RaccoonEnvelope } | undefined> => {
+    try {
+      const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/user_info`, {
+        method: 'GET',
+        headers: raccoonHeaders(credential),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+      })
+      const parsed = await response.json().catch(() => undefined)
+      if (parsed === undefined) return undefined
+      return { ok: response.ok, status: response.status, envelope: parseEnvelope(parsed, response.status) }
+    } catch {
+      return undefined
+    }
+  }
+
+  let res = await fetchUserInfo()
+  if (
+    res !== undefined
+    && res.envelope.code !== 0
+    && isIamConfirmRequiredError(res.envelope.code, `${res.envelope.message} ${res.envelope.details}`)
+  ) {
+    const confirmed = await ensureRaccoonIamConfirm(credential, signal, { fetcher, force: true })
+    if (confirmed.confirmed) res = await fetchUserInfo()
+  }
+  if (res === undefined || !res.ok || res.envelope.code !== 0 || res.envelope.data === undefined) {
     return credential
   }
-  if (!response.ok) return credential
-
-  let envelope: RaccoonEnvelope
-  try {
-    envelope = parseEnvelope(await response.json(), response.status)
-  } catch {
-    return credential
-  }
-  if (envelope.code !== 0 || envelope.data === undefined) return credential
-
-  const userId = typeof envelope.data.id === 'string' ? envelope.data.id : ''
-  const name = typeof envelope.data.name === 'string' ? envelope.data.name : ''
-  const officeIdentity = typeof envelope.data.office_identity === 'string' ? envelope.data.office_identity : ''
-  const phone = typeof envelope.data.phone === 'string' ? envelope.data.phone : ''
+  const data = res.envelope.data
+  const userId = typeof data.id === 'string' ? data.id : ''
+  const name = typeof data.name === 'string' ? data.name : ''
+  const officeIdentity = typeof data.office_identity === 'string' ? data.office_identity : ''
+  const phone = typeof data.phone === 'string' ? data.phone : ''
 
   // ⚠️ 优先用服务端的 `id` 作 uid —— 它比 JWT 的 `sub` 更稳定
   // （`src/raccoon-oauth.ts:330-355`）。
