@@ -34,6 +34,7 @@ import {
   type ProviderCredential,
   type ProviderModel,
 } from './types.js'
+import { egressFetch, findEgressLabel, normalizeEgressUrl, resolveCroliEgress } from './egress.js'
 
 // ─────────────────────────── 协议常量 ───────────────────────────
 
@@ -878,6 +879,14 @@ export function parseCroliCredential(raw: unknown): ProviderCredential {
     extras['freeTrialOnly'] = 'true'
   }
 
+  const rawEgressProxy = pickSecret('egressProxy', 'egress_proxy')
+  const normEgressProxy = normalizeEgressUrl(rawEgressProxy)
+  if (normEgressProxy) {
+    extras['egressProxy'] = normEgressProxy
+    const rawEgressLabel = pickSecret('egressLabel', 'egress_label')
+    extras['egressLabel'] = rawEgressLabel || findEgressLabel(normEgressProxy)
+  }
+
   return {
     provider: CROLI_PROVIDER_ID,
     uid,
@@ -991,6 +1000,9 @@ export async function completeCroliOAuthLogin(
     state?: string
     redirectUri?: string
     clientId?: string
+    /** 可选固定出口代理 URL（新号登录全程走所分配 VPS 出口并持久化至 credential.extras）。 */
+    egressProxy?: string
+    egressLabel?: string
   },
   signal?: AbortSignal,
   fetchImpl: typeof fetch = globalThis.fetch,
@@ -999,24 +1011,30 @@ export async function completeCroliOAuthLogin(
   const clientId = cleanSecret(params.clientId) || CROLI_OAUTH_CLIENT_ID
   const redirectUri = (params.redirectUri ?? '').trim() || CROLI_DEFAULT_REDIRECT_URI
   const tokenUrl = assertSafeCroliUrl(CROLI_CLERK_TOKEN_URL)
+  const normProxy = params.egressProxy ? normalizeEgressUrl(params.egressProxy) : ''
 
-  const res = await fetchImpl(tokenUrl.toString(), {
-    method: 'POST',
-    redirect: 'error',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': CROLI_USER_AGENT,
+  const res = await egressFetch(
+    tokenUrl.toString(),
+    {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': CROLI_USER_AGENT,
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code,
+        code_verifier: params.verifier,
+        redirect_uri: redirectUri,
+      }).toString(),
+      signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
     },
-    body: new URLSearchParams({
-      grant_type: 'authorization_code',
-      client_id: clientId,
-      code,
-      code_verifier: params.verifier,
-      redirect_uri: redirectUri,
-    }).toString(),
-    signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
-  })
+    normProxy || undefined,
+    fetchImpl,
+  )
 
   const data = (await res.json().catch(() => null)) as Record<string, unknown> | null
   if (!res.ok) {
@@ -1051,16 +1069,21 @@ export async function completeCroliOAuthLogin(
   let name = ''
   try {
     const infoUrl = assertSafeCroliUrl(CROLI_CLERK_USERINFO_URL)
-    const infoRes = await fetchImpl(infoUrl.toString(), {
-      method: 'GET',
-      redirect: 'error',
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
-        'User-Agent': CROLI_USER_AGENT,
+    const infoRes = await egressFetch(
+      infoUrl.toString(),
+      {
+        method: 'GET',
+        redirect: 'error',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/json',
+          'User-Agent': CROLI_USER_AGENT,
+        },
+        signal: buildTimedSignal(signal, 8_000),
       },
-      signal: buildTimedSignal(signal, 8_000),
-    })
+      normProxy || undefined,
+      fetchImpl,
+    )
     if (infoRes.ok) {
       const info = (await infoRes.json().catch(() => null)) as Record<string, unknown> | null
       email = cleanSecret(info?.['email']) || cleanSecret(info?.['email_address'])
@@ -1077,6 +1100,7 @@ export async function completeCroliOAuthLogin(
     expires_at: expiresAt,
     ...(email ? { email } : {}),
     ...(name ? { nickname: name } : {}),
+    ...(normProxy ? { egressProxy: normProxy, egressLabel: params.egressLabel || findEgressLabel(normProxy) } : {}),
   })
 }
 
@@ -1167,18 +1191,25 @@ async function croliSafeFetch(
   rawUrl: string,
   init: RequestInit,
   fetchImpl: typeof fetch = globalThis.fetch,
+  proxyUrl?: string,
 ): Promise<Response> {
   const safeUrl = assertSafeCroliUrl(rawUrl)
-  return fetchImpl(safeUrl.toString(), {
-    ...init,
-    redirect: 'error',
-  })
+  return egressFetch(
+    safeUrl.toString(),
+    {
+      ...init,
+      redirect: 'error',
+    },
+    proxyUrl,
+    fetchImpl,
+  )
 }
 
 async function fetchRelaySearchKey(
   clerkJwt: string,
   signal: AbortSignal | undefined,
   fetchImpl: typeof fetch,
+  proxyUrl?: string,
 ): Promise<{ gatewayKey: string; models: string[] }> {
   let res: Response
   try {
@@ -1194,6 +1225,7 @@ async function fetchRelaySearchKey(
         signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
       },
       fetchImpl,
+      proxyUrl,
     )
   } catch (err) {
     if (err instanceof ProviderError) throw err
@@ -1328,6 +1360,7 @@ export async function ensureCroliDeviceAndKey(
   }
 
   const runEnsure = async (): Promise<CroliResolvedDeviceAndKey> => {
+    const egress = resolveCroliEgress(credential)
     let registeredDevice: CroliDeviceIdentity
 
     // 若设备私钥已成功注册但仅缺 gatewayKey（例如上次 Step 4 relay/search 偶发超时），
@@ -1352,6 +1385,7 @@ export async function ensureCroliDeviceAndKey(
           signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
         },
         fetchImpl,
+        egress.url,
       )
       const challengeData = (await challengeRes.json().catch(() => null)) as Record<string, unknown> | null
       const challenge = cleanSecret(challengeData?.['challenge'])
@@ -1397,6 +1431,7 @@ export async function ensureCroliDeviceAndKey(
           signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
         },
         fetchImpl,
+        egress.url,
       )
       const registerData = (await registerRes.json().catch(() => null)) as Record<string, unknown> | null
 
@@ -1442,14 +1477,18 @@ export async function ensureCroliDeviceAndKey(
       }
 
       // 🔴 Step 3 一旦成功立即写入 credential.extras：即使紧接着的 Step 4 relay/search 临时超时，
-      // 外层 finally 也会把已注册成功的设备私钥落盘到 SQLite，绝不白烧设备名额。
+      // 外层 finally 也会把已注册成功的设备私钥与固定出口落盘到 SQLite，绝不白烧设备名额或飘移 IP。
       applyResolvedDeviceToCredential(credential, registeredDevice)
+      if (!credential.extras['egressProxy'] && egress.url !== 'direct') {
+        credential.extras['egressProxy'] = egress.url
+        credential.extras['egressLabel'] = egress.label
+      }
     }
 
     // Step 4: GET /relay/api/relay/search 换取 csk_
     const relay = existingKey
       ? { gatewayKey: existingKey, models: [] as string[] }
-      : await fetchRelaySearchKey(clerkJwt, signal, fetchImpl)
+      : await fetchRelaySearchKey(clerkJwt, signal, fetchImpl, egress.url)
 
     applyResolvedDeviceToCredential(credential, registeredDevice, relay.gatewayKey)
 
@@ -1544,6 +1583,7 @@ export async function listCroliDevices(
     })
   }
 
+  const egress = resolveCroliEgress(credential)
   const res = await croliSafeFetch(
     CROLI_DEVICE_LIST_URL,
     {
@@ -1558,6 +1598,7 @@ export async function listCroliDevices(
       signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
     },
     fetchImpl,
+    egress.url,
   )
 
   const text = await res.text().catch(() => '')
@@ -1635,6 +1676,7 @@ export async function removeCroliDevice(
     })
   }
 
+  const egress = resolveCroliEgress(credential)
   const res = await croliSafeFetch(
     CROLI_DEVICE_REMOVE_URL,
     {
@@ -1649,6 +1691,7 @@ export async function removeCroliDevice(
       signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
     },
     fetchImpl,
+    egress.url,
   )
 
   const text = await res.text().catch(() => '')
@@ -1738,6 +1781,7 @@ export async function refreshCroliCredential(
     const oldPayload = oldJwt ? decodeJwtPayload(oldJwt) : null
     const clientId = cleanSecret(oldPayload?.['client_id']) || CROLI_OAUTH_CLIENT_ID
 
+    const egress = resolveCroliEgress(credential)
     let res: Response
     try {
       res = await croliSafeFetch(
@@ -1757,6 +1801,7 @@ export async function refreshCroliCredential(
           signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
         },
         fetchImpl,
+        egress.url,
       )
     } catch (err) {
       if (err instanceof ProviderError) throw err
@@ -2203,17 +2248,23 @@ export async function listModels(
     device: resolved.device,
   })
 
+  const egress = resolveCroliEgress(credential)
   try {
-    const res = await croliSafeFetch(CROLI_MODELS_URL, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${resolved.gatewayKey}`,
-        Accept: 'application/json',
-        'User-Agent': CROLI_USER_AGENT,
-        ...signedHeaders,
+    const res = await croliSafeFetch(
+      CROLI_MODELS_URL,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${resolved.gatewayKey}`,
+          Accept: 'application/json',
+          'User-Agent': CROLI_USER_AGENT,
+          ...signedHeaders,
+        },
+        signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
       },
-      signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
-    })
+      globalThis.fetch,
+      egress.url,
+    )
 
     if (!res.ok) {
       const text = await res.text().catch(() => '')
@@ -2266,6 +2317,7 @@ export async function fetchCroliBalanceDetail(
     })
   }
 
+  const egress = resolveCroliEgress(credential)
   const doGet = (): Promise<Response> =>
     croliSafeFetch(
       CROLI_BALANCE_URL,
@@ -2279,6 +2331,7 @@ export async function fetchCroliBalanceDetail(
         signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
       },
       fetchImpl,
+      egress.url,
     )
 
   let res: Response
@@ -2314,6 +2367,7 @@ export async function fetchCroliBalanceDetail(
           signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
         },
         fetchImpl,
+        egress.url,
       )
 
     let bootRes = await doBootstrap()
@@ -2681,14 +2735,20 @@ export async function chat(
     ...signedHeaders,
   }
 
+  const egress = resolveCroliEgress(credential)
   let res: Response
   try {
-    res = await croliSafeFetch(CROLI_CHAT_COMPLETIONS_URL, {
-      method: 'POST',
-      headers,
-      body: bytes,
-      signal: buildTimedSignal(request.signal, CROLI_CHAT_TIMEOUT_MS),
-    })
+    res = await croliSafeFetch(
+      CROLI_CHAT_COMPLETIONS_URL,
+      {
+        method: 'POST',
+        headers,
+        body: bytes,
+        signal: buildTimedSignal(request.signal, CROLI_CHAT_TIMEOUT_MS),
+      },
+      globalThis.fetch,
+      egress.url,
+    )
   } catch (err) {
     if (request.signal.aborted) {
       throw new ProviderError({ provider: CROLI_PROVIDER_ID, message: '请求已被客户端取消' })
@@ -2865,6 +2925,7 @@ async function croliOpsJson(
   body: Record<string, unknown> | undefined,
   signal: AbortSignal,
   fetchImpl: typeof fetch,
+  proxyUrl?: string,
 ): Promise<{ status: number; data: Record<string, unknown> }> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${clerkJwt}`,
@@ -2882,6 +2943,7 @@ async function croliOpsJson(
       signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
     },
     fetchImpl,
+    proxyUrl,
   )
 
   const text = await res.text().catch(() => '')
@@ -2922,8 +2984,15 @@ export async function checkin(
     })
   }
 
+  const egress = resolveCroliEgress(credential)
+  const opsCall = (
+    url: string,
+    method: 'GET' | 'POST',
+    body: Record<string, unknown> | undefined,
+  ) => croliOpsJson(url, clerkJwt, method, body, signal, fetchImpl, egress.url)
+
   const fetchHome = async (): Promise<Record<string, unknown>> => {
-    const { data } = await croliOpsJson(CROLI_OPS_HOME_URL, clerkJwt, 'GET', undefined, signal, fetchImpl)
+    const { data } = await opsCall(CROLI_OPS_HOME_URL, 'GET', undefined)
     return data
   }
 
@@ -2968,7 +3037,7 @@ export async function checkin(
       }
       // Rust 后端（serde）要求 taskId 为 i64 整数（如 1），严禁强转成字符串 "1" 否则报 HTTP 400
       const taskIdPayload: number | string = /^\d+$/.test(taskIdStr) ? Number(taskIdStr) : taskIdStr
-      const res = await croliOpsJson(CROLI_OPS_CHECKIN_URL, clerkJwt, 'POST', { taskId: taskIdPayload }, signal, fetchImpl)
+      const res = await opsCall(CROLI_OPS_CHECKIN_URL, 'POST', { taskId: taskIdPayload })
       const payload = unwrapOpsData(res.data)
       if (res.status === 409 || payload['alreadyCheckedIn'] === true) {
         checkinAlreadyDone = true
@@ -3004,18 +3073,11 @@ export async function checkin(
 
       if (!claimable) {
         // 上报 agent_turn_completed 事件触发任务完成
-        const eventRes = await croliOpsJson(
-          CROLI_OPS_EVENTS_URL,
-          clerkJwt,
-          'POST',
-          {
-            eventKey: CROLI_FIRST_CHAT_EVENT_KEY,
-            eventId: crypto.randomUUID(),
-            metadata: { source: 'task_center' },
-          },
-          signal,
-          fetchImpl,
-        )
+        const eventRes = await opsCall(CROLI_OPS_EVENTS_URL, 'POST', {
+          eventKey: CROLI_FIRST_CHAT_EVENT_KEY,
+          eventId: crypto.randomUUID(),
+          metadata: { source: 'task_center' },
+        })
         const evPayload = unwrapOpsData(eventRes.data)
         gained += readAwardedCredits(evPayload)
 
@@ -3034,14 +3096,7 @@ export async function checkin(
         if (taskId) {
           const claimBody: Record<string, unknown> = { milestoneIndex: claimable.milestoneIndex }
           if (claimable.periodKey) claimBody['periodKey'] = claimable.periodKey
-          const claimRes = await croliOpsJson(
-            `${CROLI_OPS_TASKS_URL}/${encodeURIComponent(taskId)}/claim`,
-            clerkJwt,
-            'POST',
-            claimBody,
-            signal,
-            fetchImpl,
-          )
+          const claimRes = await opsCall(`${CROLI_OPS_TASKS_URL}/${encodeURIComponent(taskId)}/claim`, 'POST', claimBody)
           const claimPayload = unwrapOpsData(claimRes.data)
           const claimedCredits = readAwardedCredits(claimPayload)
           gained += claimedCredits
@@ -3076,14 +3131,7 @@ export async function checkin(
       try {
         const claimBody: Record<string, unknown> = { milestoneIndex: item.milestoneIndex }
         if (item.periodKey) claimBody['periodKey'] = item.periodKey
-        const claimRes = await croliOpsJson(
-          `${CROLI_OPS_TASKS_URL}/${encodeURIComponent(taskId)}/claim`,
-          clerkJwt,
-          'POST',
-          claimBody,
-          signal,
-          fetchImpl,
-        )
+        const claimRes = await opsCall(`${CROLI_OPS_TASKS_URL}/${encodeURIComponent(taskId)}/claim`, 'POST', claimBody)
         const claimPayload = unwrapOpsData(claimRes.data)
         const awarded = readAwardedCredits(claimPayload)
         gained += awarded

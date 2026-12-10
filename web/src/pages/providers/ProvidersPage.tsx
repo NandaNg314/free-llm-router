@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
+  Globe,
   GripVertical,
   Layers,
   List,
@@ -1533,19 +1534,28 @@ interface CroliDeviceItem {
   isCurrent: boolean
 }
 
+interface CroliEgressNodeInfo {
+  url: string
+  rawKey?: string
+  label: string
+}
+
 interface CroliDeviceListResponse {
   devices: CroliDeviceItem[]
   currentDeviceId: string
   limit: number
+  egress?: CroliEgressNodeInfo
+  egressPool?: CroliEgressNodeInfo[]
 }
 
-/** Croli 绑定设备管理弹窗：支持直接查看 3 台配额占用并移除失效旧设备，无需开启桌面端。 */
+/** Croli 绑定设备与固定出口管理弹窗：支持查看 3 台配额占用、一键解绑旧设备及切换固定 VPS 出口 IP。 */
 function CroliDevicesDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [data, setData] = useState<CroliDeviceListResponse | null>(null)
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [removingId, setRemovingId] = useState<string | null>(null)
+  const [savingEgress, setSavingEgress] = useState(false)
 
   const loadDevices = async (target: Account) => {
     setLoading(true)
@@ -1596,16 +1606,34 @@ function CroliDevicesDialog({ account, onClose }: { account: Account | null; onC
     }
   }
 
+  const handleSwitchEgress = async (node: CroliEgressNodeInfo) => {
+    if (!account) return
+    setSavingEgress(true)
+    try {
+      const res = await api<{ ok: boolean; egress: CroliEgressNodeInfo }>('/admin/providers/croli/egress', {
+        method: 'POST',
+        json: { uid: account.uid, realm: account.realm, egressProxy: node.rawKey || node.url },
+      })
+      toast.success(`已固定绑定出口：${res.egress.label}`)
+      setData((prev) => (prev ? { ...prev, egress: res.egress } : prev))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '切换出口失败')
+    } finally {
+      setSavingEgress(false)
+    }
+  }
+
   const count = data?.devices.length ?? 0
   const limit = data?.limit ?? 3
   const atLimit = data !== null && count >= limit
+  const egressPool = data?.egressPool ?? []
 
   return (
     <Dialog
       open={account !== null}
       onOpenChange={(o) => !o && onClose()}
-      title="Croli 绑定设备管理"
-      description="每个 Croli 账号最多同时绑定 3 台设备；解绑不再使用的旧设备即可释放配额。"
+      title="Croli 绑定设备与出口节点"
+      description="每个账号固定绑定 1 台独立虚拟设备与 1 个 VPS 出口 IP；最多允许 3 台设备，可随时解绑旧设备。"
       footer={
         <>
           <Button
@@ -1638,6 +1666,48 @@ function CroliDevicesDialog({ account, onClose }: { account: Account | null; onC
               </Badge>
             )}
           </div>
+
+          {data?.egress && (
+            <div className="space-y-2 rounded-xl border border-black/[0.06] bg-white px-3.5 py-3 dark:border-white/[0.07] dark:bg-[#121215]">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2 text-xs font-medium">
+                  <Globe className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                  <span>固定出口 IP 节点</span>
+                </div>
+                <span className="inline-flex shrink-0 items-center rounded-md bg-[#0071E3]/10 px-2 py-0.5 text-[11px] font-medium text-[#0071E3] dark:bg-[#0A84FF]/15 dark:text-[#64B5FF]">
+                  {data.egress.label}
+                </span>
+              </div>
+              {egressPool.length > 1 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {egressPool.map((node) => {
+                    const active = (data.egress?.rawKey || data.egress?.url) === (node.rawKey || node.url)
+                    return (
+                      <button
+                        key={node.rawKey || node.url}
+                        type="button"
+                        disabled={savingEgress || active}
+                        onClick={() => void handleSwitchEgress(node)}
+                        className={cn(
+                          'cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-all active:scale-[0.98] disabled:cursor-default',
+                          active
+                            ? 'border-[#0071E3] bg-[#0071E3] text-white'
+                            : 'border-black/10 bg-black/[0.02] text-foreground hover:bg-black/[0.05] dark:border-white/10 dark:bg-white/[0.03] dark:hover:bg-white/[0.07]',
+                        )}
+                      >
+                        {node.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              <p className="text-muted-foreground text-[11.5px] leading-relaxed">
+                {egressPool.length > 1
+                  ? '该账号的登录续期、签到、余额与对话全链路固定走所选 VPS 出口；非必要请勿频繁切换，避免跨区漂移。'
+                  : '当前仅使用本机直连；在服务器配置 CROLI_EGRESS_PROXIES 后即可启用多 VPS 出口分流。'}
+              </p>
+            </div>
+          )}
 
           {loading && !data && <Skeleton className="h-28 w-full" />}
 

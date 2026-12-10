@@ -2572,6 +2572,25 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const expectedState = sessionString(saved.payload, 'expectedState')
     try {
       const { completeCroliOAuthLogin, croliProvider, ensureCroliDeviceAndKey } = await import('./providers/croli.js')
+      const { getCroliEgressPool, pickLeastLoadedCroliEgress, resolveCroliEgress } = await import('./providers/egress.js')
+      // 若已配置多 VPS 出口池，按当前已有 Croli 账号分布挑选负载最轻的出口节点，
+      // 让新号从 OAuth 换票、设备注册到首次开户全程固定走同一台 VPS 出口。
+      let assignedEgress: { url: string; label: string } | null = null
+      if (getCroliEgressPool().length > 0) {
+        try {
+          const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+          const existingAccounts = await cnPool.listAccounts('cn', now)
+          const usedUrls: string[] = []
+          for (const a of existingAccounts) {
+            if ((a.provider ?? DEFAULT_PROVIDER) !== 'croli') continue
+            const c = (await cnPool.getCredential(a.uid)) as ProviderCredential | undefined
+            if (c) usedUrls.push(resolveCroliEgress(c).url)
+          }
+          assignedEgress = pickLeastLoadedCroliEgress(usedUrls)
+        } catch {
+          // 负载统计失败时回落默认分配，不阻断登录
+        }
+      }
       const credential = await completeCroliOAuthLogin(
         {
           callbackInput,
@@ -2579,6 +2598,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           ...(expectedState ? { state: expectedState } : {}),
           ...(redirectUri ? { redirectUri } : {}),
           ...(clientId ? { clientId } : {}),
+          ...(assignedEgress ? { egressProxy: assignedEgress.url, egressLabel: assignedEgress.label } : {}),
         },
         AbortSignal.timeout(20_000),
       )
@@ -2625,10 +2645,21 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
     try {
       const { listCroliDevices } = await import('./providers/croli.js')
-      const { value } = await withRefreshRetry(env, pool, 'croli', credential, (c) =>
+      const { getCroliEgressPool, maskEgressUrl, resolveCroliEgress } = await import('./providers/egress.js')
+      const { credential: activeCred, value } = await withRefreshRetry(env, pool, 'croli', credential, (c) =>
         listCroliDevices(c, AbortSignal.timeout(20_000)),
       )
-      return json(value)
+      const currentEgress = resolveCroliEgress(activeCred)
+      const egressPool = getCroliEgressPool().map((n) => ({ url: maskEgressUrl(n.url), rawKey: n.url, label: n.label }))
+      return json({
+        ...value,
+        egress: {
+          url: maskEgressUrl(currentEgress.url),
+          rawKey: currentEgress.url,
+          label: currentEgress.label,
+        },
+        egressPool,
+      })
     } catch (error) {
       const status = error instanceof ProviderError && error.httpStatus >= 400 ? error.httpStatus : 502
       return jsonError(
@@ -2637,6 +2668,41 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         'croli_devices_list_failed',
       )
     }
+  }
+
+  // ── Croli 固定出口节点切换（多 VPS 一号一 IP 分流） ──
+  if (path === '/admin/providers/croli/egress' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      uid?: string
+      realm?: string
+      egressProxy?: string
+    }
+    const uid = typeof body.uid === 'string' ? body.uid.trim() : ''
+    const realm = body.realm === 'global' ? 'global' : 'cn'
+    const rawProxy = typeof body.egressProxy === 'string' ? body.egressProxy.trim() : ''
+    if (!uid || !rawProxy) {
+      return jsonError(400, '请提供账号 uid 与目标出口节点', 'missing_params')
+    }
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
+    if (credential === undefined) {
+      return jsonError(404, '账号不存在或缺少凭据', 'account_not_found')
+    }
+    const { getCroliEgressPool, maskEgressUrl, normalizeEgressUrl } = await import('./providers/egress.js')
+    const allowed = getCroliEgressPool()
+    const matched = allowed.find((n) => n.url === rawProxy || maskEgressUrl(n.url) === rawProxy)
+    const targetUrl = matched ? matched.url : normalizeEgressUrl(rawProxy)
+    if (!targetUrl || (allowed.length > 0 && !matched)) {
+      return jsonError(400, '所选出口节点不在当前已配置的出口池中', 'invalid_egress')
+    }
+    const label = matched?.label ?? (targetUrl === 'direct' ? '本机直连' : maskEgressUrl(targetUrl))
+    credential.extras['egressProxy'] = targetUrl
+    credential.extras['egressLabel'] = label
+    await pool.putCredential(uid, credential, Date.now())
+    return json({
+      ok: true,
+      egress: { url: maskEgressUrl(targetUrl), rawKey: targetUrl, label },
+    })
   }
 
   if (path === '/admin/providers/croli/devices/remove' && request.method === 'POST') {
@@ -6920,6 +6986,10 @@ export async function runScheduledProviderCheckins(
   pool: DurableObjectStub<AccountPoolDO>,
 ): Promise<{ checked: number; skipped: number; failed: number }> {
   const today = cstDay(now)
+  const cstHour = new Date(now + 8 * 3_600_000).getUTCHours()
+  const activeCroliCount = accounts.filter(
+    (a) => !a.disabled && a.needsRelogin !== true && (a.provider ?? DEFAULT_PROVIDER) === 'croli',
+  ).length
   let checked = 0
   let skipped = 0
   let failed = 0
@@ -6936,6 +7006,22 @@ export async function runScheduledProviderCheckins(
     if (account.lastCheckinDay === today) {
       skipped += 1
       continue
+    }
+
+    // 多号 Croli 防齐步走风控：当存在多个 Croli 账号且处于上午 08:00~10:59 签到窗口时，
+    // 按 (uid + 今日日期) 确定性错峰分散到 8/9/10 不同小时槽位；11:00 后兜底全签防遗漏。
+    if (providerId === 'croli' && activeCroliCount > 1 && cstHour >= 8 && cstHour <= 10) {
+      let h = 2166136261
+      const seed = `${account.uid}:${today}`
+      for (let i = 0; i < seed.length; i += 1) {
+        h ^= seed.charCodeAt(i)
+        h = Math.imul(h, 16777619)
+      }
+      const targetHour = 8 + ((h >>> 0) % 3)
+      if (cstHour < targetHour) {
+        skipped += 1
+        continue
+      }
     }
 
     let credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined

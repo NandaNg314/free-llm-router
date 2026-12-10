@@ -1795,3 +1795,78 @@ test('Croli v2.0.7: probeCroliFreeTrial 30s 短时缓存、低水位实时核验
   assert.equal(p5.allowed, true)
   assert.equal(p5.expiring, 1000)
 })
+
+test('Croli v2.1.0: 多 VPS 出口池解析、存量老号锁定 direct、新号最少负载均匀分配及代理钩子透传', async () => {
+  const {
+    configureCroliEgressPool,
+    getCroliEgressPool,
+    maskEgressUrl,
+    pickLeastLoadedCroliEgress,
+    resolveCroliEgress,
+    setProxyFetchHandler,
+  } = await import('../src/providers/egress.ts')
+
+  const rawPool =
+    'direct|AMD-VPS1,http://172.17.0.1:18102|AMD-VPS2,http://user:pass@172.17.0.1:18103|ARM-VPS1,http://172.17.0.1:18104|VPS-KR'
+  const parsed = configureCroliEgressPool(rawPool)
+  assert.equal(parsed.length, 4)
+  assert.deepEqual(
+    getCroliEgressPool().map((n) => n.label),
+    ['AMD-VPS1', 'AMD-VPS2', 'ARM-VPS1', 'VPS-KR'],
+  )
+  assert.equal(maskEgressUrl('http://user:pass@172.17.0.1:18103'), 'http://***@172.17.0.1:18103')
+
+  // ① 已绑定设备的存量老号（无 egressProxy 字段）默认稳妥锁在 direct，绝不跨国漂移 IP
+  const jwt = makeJwt({ sub: 'user_legacy_01', exp: Math.floor(Date.now() / 1000) + 7200 })
+  const legacyCred = parseCroliCredential({
+    access_token: jwt,
+    refresh_token: 'rt_legacy',
+    deviceRegistered: true,
+    deviceId: 'dev_legacy_1',
+  })
+  assert.equal(resolveCroliEgress(legacyCred).url, 'direct')
+  assert.equal(resolveCroliEgress(legacyCred).label, 'AMD-VPS1')
+
+  // ② 新号最少负载均匀分配到 4 台 VPS 出口
+  const used: string[] = ['direct']
+  const n2 = pickLeastLoadedCroliEgress(used)!
+  assert.equal(n2.label, 'AMD-VPS2')
+  used.push(n2.url)
+  const n3 = pickLeastLoadedCroliEgress(used)!
+  assert.equal(n3.label, 'ARM-VPS1')
+  used.push(n3.url)
+  const n4 = pickLeastLoadedCroliEgress(used)!
+  assert.equal(n4.label, 'VPS-KR')
+  used.push(n4.url)
+  const n5 = pickLeastLoadedCroliEgress(used)!
+  assert.equal(n5.label, 'AMD-VPS1')
+
+  // ③ 显式指定 egressProxy 时，croliProvider.balance() 全链路经由代理钩子发往对应 VPS 出口
+  const krCred = parseCroliCredential({
+    access_token: jwt,
+    refresh_token: 'rt_kr',
+    egressProxy: 'http://172.17.0.1:18104',
+    egressLabel: 'VPS-KR',
+  })
+  assert.equal(resolveCroliEgress(krCred).url, 'http://172.17.0.1:18104')
+  assert.equal(resolveCroliEgress(krCred).label, 'VPS-KR')
+
+  const routedCalls: Array<{ url: string; proxy: string }> = []
+  setProxyFetchHandler(async (url, _init, proxyUrl) => {
+    routedCalls.push({ url, proxy: proxyUrl })
+    return new Response(JSON.stringify({ balance: 1500 }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  })
+  try {
+    const bal = await croliProvider.balance!(krCred, new AbortController().signal)
+    assert.equal(bal.total, 1500)
+    assert.equal(routedCalls.length, 1)
+    assert.equal(routedCalls[0]?.url, 'https://ds.croli.net/credits/v1/account/balance')
+    assert.equal(routedCalls[0]?.proxy, 'http://172.17.0.1:18104')
+  } finally {
+    setProxyFetchHandler(null)
+    configureCroliEgressPool(undefined)
+  }
+})
