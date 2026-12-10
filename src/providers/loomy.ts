@@ -755,6 +755,9 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
     if (LOOMY_RETIRED_MODEL_IDS.has(id.toLowerCase())) continue
     const rawName = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id
     const contextWindow = Number(entry.context_length)
+    const { rate } = splitLoomyRate(rawName)
+    const parsedFactor = rate.length > 0 ? Number(rate.replace(/^[x×]/i, '')) : Number.NaN
+    const priceFactor = Number.isFinite(parsedFactor) && parsedFactor >= 0 ? parsedFactor : undefined
     models.push({
       id,
       name: loomyDisplayName(rawName),
@@ -763,9 +766,9 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
       // 编造数值会让客户端算出错误的预算。
       maxOutput: 0,
       supportsImage: readInputModalities(entry).includes('image'),
-      // ⚠️ 恒 false：Loomy 没有「免费模型」概念，只有**倍率**
-      //（`GLM 5.3 Flash · x0.8` 是便宜，不是免费）。编造 isFree 会误导面板。
-      isFree: false,
+      // 仅当上游显式标 x0 时视为免费，其余保留真实倍率（如 x0.8 是低倍率而非免费）。
+      isFree: priceFactor === 0,
+      ...(priceFactor !== undefined ? { priceFactor } : {}),
     })
   }
   return models

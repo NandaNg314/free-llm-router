@@ -791,6 +791,7 @@ export function parseRaccoonCatalog(payload: unknown): RaccoonCatalogResult {
       // 而 `effective === 0` 是当前生效价为零。判据用后者（它是实际计价口径）；
       // 前者会随时间失效却仍被标成免费。
       isFree: effective === 0,
+      ...(Number.isFinite(effective) && effective >= 0 ? { priceFactor: effective } : {}),
     })
   }
   return defaultModelRaw === undefined ? { models: out } : { models: out, defaultModel: defaultModelRaw }

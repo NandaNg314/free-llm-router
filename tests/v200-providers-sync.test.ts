@@ -998,6 +998,24 @@ test('loomy：对齐 deepseek-v4.1-flash-1017 wire id 并过滤已下线模型',
     ],
   })
   assert.deepEqual(models.map((m) => m.id), ['deepseek-v4.1-flash-1017'])
+  assert.equal(models[0]?.priceFactor, 1)
+
+  // Raccoon 目录同时透出标准数值 priceFactor（含 0 = 免费），供前端「资费」列直接展示倍率
+  const rcCat = parseRaccoonCatalog({
+    code: 0,
+    data: {
+      categories: [{
+        type: 'chat',
+        models: [
+          { name: 'sn-glm-5-3', description: 'GLM-5-3', billing_effective_multiplier: 0.75, billing_multiplier: 1, visible: true },
+          { name: 'sn-free', description: 'SenseNova Free', billing_effective_multiplier: 0, billing_multiplier: 0.5, visible: true },
+        ],
+      }],
+    },
+  })
+  assert.equal(rcCat.models[0]?.priceFactor, 0.75)
+  assert.equal(rcCat.models[1]?.priceFactor, 0)
+  assert.equal(rcCat.models[1]?.isFree, true)
 })
 
 // ─────────────────── 7. Canonical Models 聚合归并验证 ───────────────────

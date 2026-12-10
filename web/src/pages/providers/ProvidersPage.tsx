@@ -3,10 +3,12 @@ import {
   Ban,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Download,
   GripVertical,
   Layers,
+  List,
   Loader2,
   MoreHorizontal,
   Pin,
@@ -24,7 +26,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { PIN_META, PinBadge } from '@/components/PinBadge'
 import { StatCardCompact as StatCard } from '@/components/StatCard'
@@ -65,6 +67,7 @@ import { AddAccountDialog } from './AddAccountDialog'
 import { ProviderSheet, type SheetTab } from './ProviderSheet'
 
 type Filter = 'all' | 'ok' | 'issue' | 'disabled'
+type ViewMode = 'grouped' | 'flat'
 
 export function ProvidersPage() {
   const providers = useProviders()
@@ -72,6 +75,8 @@ export function ProvidersPage() {
   const pool = usePool()
   const pins = usePins()
   const [filter, setFilter] = useState<Filter>('all')
+  const [selectedProvider, setSelectedProvider] = useState('')
+  const [viewMode, setViewMode] = useState<ViewMode>('grouped')
   const [q, setQ] = useState('')
   const [openProvider, setOpenProvider] = useState<Provider | null>(null)
   const [sheetTab, setSheetTab] = useState<SheetTab>('accounts')
@@ -113,29 +118,78 @@ export function ProvidersPage() {
 
   const providerName = (id: string) => providers.data?.providers.find((p) => p.id === id)?.name ?? id
 
+  const providerOrderIndex = useMemo(() => {
+    const m = new Map<string, number>()
+    ;(providers.data?.providers ?? []).forEach((p, idx) => m.set(p.id, idx))
+    return m
+  }, [providers.data])
+
+  const matchesStatusAndQuery = (a: Account, kw: string): boolean => {
+    const s = accountStatus(a)
+    if (filter === 'ok' && s !== 'ok') return false
+    // ⚠️ 「有问题」必须覆盖全部非正常态（含需重登与额度耗尽），且不混同于手动停用
+    if (
+      filter === 'issue' &&
+      !(
+        s === 'cooling' ||
+        s === 'credit_exhausted' ||
+        s === 'breaker' ||
+        s === 'model' ||
+        s === 'degraded' ||
+        s === 'restricted' ||
+        s === 'relogin'
+      )
+    )
+      return false
+    if (filter === 'disabled' && s !== 'disabled') return false
+    return !kw || `${a.nickname} ${a.uid} ${a.provider} ${providerName(a.provider)}`.toLowerCase().includes(kw)
+  }
+
+  /** 按当前状态与搜索词统计每个供应商的账号分布（供分类胶囊展示）。 */
+  const providerTabs = useMemo(() => {
+    const kw = q.trim().toLowerCase()
+    const stats = new Map<string, { id: string; name: string; total: number; filtered: number; ok: number }>()
+    for (const a of accounts.data ?? []) {
+      const cur = stats.get(a.provider) ?? {
+        id: a.provider,
+        name: providerName(a.provider),
+        total: 0,
+        filtered: 0,
+        ok: 0,
+      }
+      cur.total += 1
+      if (accountStatus(a) === 'ok') cur.ok += 1
+      if (matchesStatusAndQuery(a, kw)) cur.filtered += 1
+      stats.set(a.provider, cur)
+    }
+    const customOrder = (providers.data?.order?.length ?? 0) > 0
+    return [...stats.values()].sort((a, b) => {
+      if (customOrder) {
+        const ia = providerOrderIndex.get(a.id) ?? 999
+        const ib = providerOrderIndex.get(b.id) ?? 999
+        if (ia !== ib) return ia - ib
+      }
+      if (b.total !== a.total) return b.total - a.total
+      return a.name.localeCompare(b.name)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accounts.data, providers.data, providerOrderIndex, filter, q])
+
+  // 若当前选中的供应商已无账号，自动回到「全部」
+  useEffect(() => {
+    if (selectedProvider && !byProvider.has(selectedProvider)) {
+      setSelectedProvider('')
+    }
+  }, [selectedProvider, byProvider])
+
   const rows = useMemo(() => {
     const kw = q.trim().toLowerCase()
     return (accounts.data ?? []).filter((a) => {
-      const s = accountStatus(a)
-      if (filter === 'ok' && s !== 'ok') return false
-      // ⚠️ 「有问题」必须覆盖全部非正常态（含需重登与额度耗尽），且不混同于手动停用
-      if (
-        filter === 'issue' &&
-        !(
-          s === 'cooling' ||
-          s === 'credit_exhausted' ||
-          s === 'breaker' ||
-          s === 'model' ||
-          s === 'degraded' ||
-          s === 'restricted' ||
-          s === 'relogin'
-        )
-      )
-        return false
-      if (filter === 'disabled' && s !== 'disabled') return false
-      return !kw || `${a.nickname} ${a.uid} ${a.provider}`.toLowerCase().includes(kw)
+      if (selectedProvider && a.provider !== selectedProvider) return false
+      return matchesStatusAndQuery(a, kw)
     })
-  }, [accounts.data, filter, q])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accounts.data, selectedProvider, filter, q, providers.data])
 
   const c = pool.data
   const withAccounts = providers.data?.providers.filter((p) => byProvider.has(p.id)).length ?? 0
@@ -269,7 +323,10 @@ export function ProvidersPage() {
           <CardHeader className="flex-col gap-3 sm:flex-row sm:items-center">
             <div>
               <CardTitle>账号</CardTitle>
-              <CardDescription>共 {accounts.data?.length ?? 0} 个，按健康度和积分参与选号</CardDescription>
+              <CardDescription className="font-sans tabular-nums">
+                共 {accounts.data?.length ?? 0} 个
+                {selectedProvider ? ` · 当前筛选 ${providerName(selectedProvider)}（${rows.length} 个）` : ` · 分布于 ${providerTabs.length} 家供应商`}
+              </CardDescription>
             </div>
             <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
               <div className="relative w-full sm:w-52">
@@ -277,23 +334,13 @@ export function ProvidersPage() {
                 {/*
                   ⚠️ `type="search"` + `autoComplete="off"` 是为了**挡住浏览器自动填充**
                   （2026-11-07 实测故障）。
-
-                  ## 现象
-                  在登录页输入主密钥后进入面板，这个搜索框里会**自动出现主密钥**
-                  （`sk-...`），于是账号列表判定为「没有符合条件的账号」，整页空白。
-
-                  ## 原因
-                  `q` 的初始状态是 `''`，代码从未写入过密钥。是浏览器把登录页那次
-                  密码输入当成了表单凭据，登录后在本页**第一个 `text` input** 上回填。
-                  换成 `type="search"` 后它不再属于凭据填充的目标类型；`autoComplete="off"`
-                  再加一层保险。
                 */}
                 <Input
                   type="search"
                   autoComplete="off"
                   value={q}
                   onChange={(e) => setQ(e.target.value)}
-                  placeholder="搜索昵称 / UID"
+                  placeholder="搜索昵称 / UID / 供应商"
                   className="h-8 pl-8 text-[13px]"
                 />
               </div>
@@ -308,6 +355,33 @@ export function ProvidersPage() {
                   { value: 'disabled', label: '停用' },
                 ]}
               />
+              {providerTabs.length > 1 && !selectedProvider && (
+                <Segmented<ViewMode>
+                  value={viewMode}
+                  onChange={setViewMode}
+                  className="h-8 [&_button]:h-6 [&_button]:px-2 [&_button]:text-xs"
+                  options={[
+                    {
+                      value: 'grouped',
+                      label: (
+                        <>
+                          <Layers strokeWidth={1.75} />
+                          <span>分组</span>
+                        </>
+                      ),
+                    },
+                    {
+                      value: 'flat',
+                      label: (
+                        <>
+                          <List strokeWidth={1.75} />
+                          <span>列表</span>
+                        </>
+                      ),
+                    },
+                  ]}
+                />
+              )}
               <Button
                 variant="outline"
                 size="sm"
@@ -321,7 +395,83 @@ export function ProvidersPage() {
               </Button>
             </div>
           </CardHeader>
-          <AccountsTable rows={rows} loading={accounts.isLoading} providerName={providerName} query={q} />
+
+          {/* 供应商分类胶囊栏（自然换行，无横向滚动条） */}
+          {providerTabs.length > 0 && (
+            <div
+              className="flex flex-wrap items-center gap-1.5 border-t border-black/[0.05] bg-black/[0.015] px-4 py-2.5 dark:border-white/[0.06] dark:bg-white/[0.015]"
+              role="tablist"
+              aria-label="按供应商筛选账号"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectedProvider === ''}
+                onClick={() => setSelectedProvider('')}
+                className={cn(
+                  'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                  selectedProvider === ''
+                    ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
+                    : 'border-transparent bg-black/[0.04] text-muted-foreground hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
+                )}
+              >
+                <span>全部供应商</span>
+                <span
+                  className={cn(
+                    'font-sans text-[11px] tabular-nums',
+                    selectedProvider === '' ? 'opacity-80' : 'text-muted-foreground',
+                  )}
+                >
+                  {providerTabs.reduce((s, t) => s + t.filtered, 0)}
+                </span>
+              </button>
+              {providerTabs.map((tab) => {
+                const active = selectedProvider === tab.id
+                const dotColor = tab.ok === tab.total ? 'bg-[#30D158]' : tab.ok > 0 ? 'bg-[#FF9F0A]' : 'bg-[#FF453A]'
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setSelectedProvider(active ? '' : tab.id)}
+                    className={cn(
+                      'inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                      active
+                        ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
+                        : 'border-transparent bg-black/[0.04] text-foreground/85 hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
+                      !active && tab.filtered === 0 && 'opacity-50',
+                    )}
+                    title={`${tab.name}：${tab.ok}/${tab.total} 可用`}
+                  >
+                    <span className={cn('size-1.5 shrink-0 rounded-full', dotColor)} />
+                    <span className="truncate">{tab.name}</span>
+                    <span
+                      className={cn(
+                        'font-sans text-[11px] tabular-nums',
+                        active ? 'opacity-80' : 'text-muted-foreground',
+                      )}
+                    >
+                      {tab.filtered}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+          )}
+
+          <AccountsTable
+            rows={rows}
+            loading={accounts.isLoading}
+            providerName={providerName}
+            query={q}
+            groupByProvider={viewMode === 'grouped' && !selectedProvider}
+            providerOrder={providerTabs.map((t) => t.id)}
+            onOpenProvider={(pid) => {
+              const p = providers.data?.providers.find((x) => x.id === pid)
+              if (p) openSheet(p)
+            }}
+          />
         </Card>
 
         {/*
@@ -549,6 +699,9 @@ export function AccountsTable({
   providerName,
   compact,
   query,
+  groupByProvider,
+  providerOrder,
+  onOpenProvider,
 }: {
   rows: Account[]
   loading?: boolean
@@ -560,6 +713,12 @@ export function AccountsTable({
    * 空列表时看不出是「搜索词是密钥」还是「账号真没了」。
    */
   query?: string
+  /** 是否按供应商分组并支持折叠/展开（主账号页默认开启）。 */
+  groupByProvider?: boolean
+  /** 分组展示顺序（优先按主列表的供应商顺序排列）。 */
+  providerOrder?: string[]
+  /** 点击分组头右侧「管理」快捷打开该供应商抽屉。 */
+  onOpenProvider?: (providerId: string) => void
 }) {
   const toggle = useToggleAccount()
   const remove = useRemoveAccount()
@@ -575,6 +734,7 @@ export function AccountsTable({
   /** 正在编辑防封设置的账号（null = 弹窗关闭）。 */
   const [safetyFor, setSafetyFor] = useState<Account | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
 
   const selectable = !compact
   const selectedAccounts = useMemo(
@@ -583,6 +743,60 @@ export function AccountsTable({
   )
   const allSelected = selectable && rows.length > 0 && selectedAccounts.length === rows.length
   const someSelected = selectable && selectedAccounts.length > 0 && !allSelected
+
+  const grouped = useMemo(() => {
+    if (!groupByProvider) return null
+    const buckets = new Map<string, Account[]>()
+    for (const a of rows) {
+      const list = buckets.get(a.provider)
+      if (list) list.push(a)
+      else buckets.set(a.provider, [a])
+    }
+    const orderIdx = new Map<string, number>()
+    ;(providerOrder ?? []).forEach((id, i) => orderIdx.set(id, i))
+    return [...buckets.entries()]
+      .sort(([ka, la], [kb, lb]) => {
+        const ia = orderIdx.get(ka) ?? 999
+        const ib = orderIdx.get(kb) ?? 999
+        if (ia !== ib) return ia - ib
+        if (lb.length !== la.length) return lb.length - la.length
+        return ka.localeCompare(kb)
+      })
+      .map(([id, items]) => ({
+        id,
+        name: providerName ? providerName(id) : id,
+        items,
+        ok: items.filter((a) => accountStatus(a) === 'ok').length,
+        credits: items.reduce((sum, a) => sum + (Number.isFinite(a.credits) ? a.credits : 0), 0),
+      }))
+  }, [groupByProvider, rows, providerOrder, providerName])
+
+  // 分组视图下已由分组头明确标出供应商，不再重复渲染供应商列，省出横向空间
+  const showProviderCol = Boolean(providerName) && !grouped
+  const totalCols = (selectable ? 1 : 0) + 1 + (showProviderCol ? 1 : 0) + 1 + 1 + (!compact ? 1 : 0) + 1 + 1
+
+  const toggleGroup = (id: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const toggleSelectGroup = (items: Account[]) => {
+    const keys = items.map((a) => `${a.realm}:${a.uid}`)
+    const groupAllChecked = keys.length > 0 && keys.every((k) => selected.has(k))
+    setSelected((prev) => {
+      const next = new Set(prev)
+      if (groupAllChecked) {
+        for (const k of keys) next.delete(k)
+      } else {
+        for (const k of keys) next.add(k)
+      }
+      return next
+    })
+  }
 
   const toggleSelectAll = () => {
     if (allSelected) {
@@ -692,6 +906,24 @@ export function AccountsTable({
         </div>
       )}
 
+      {grouped && grouped.length > 1 && (
+        <div className="flex items-center justify-between gap-2 border-t border-black/[0.05] px-4 py-1.5 text-xs dark:border-white/[0.06]">
+          <span className="text-muted-foreground font-sans tabular-nums">
+            已按 {grouped.length} 家供应商分组
+          </span>
+          <button
+            type="button"
+            className="text-muted-foreground hover:text-foreground cursor-pointer font-medium transition-colors"
+            onClick={() => {
+              const allCollapsed = grouped.every((g) => collapsed.has(g.id))
+              setCollapsed(allCollapsed ? new Set() : new Set(grouped.map((g) => g.id)))
+            }}
+          >
+            {grouped.every((g) => collapsed.has(g.id)) ? '全部展开' : '全部折叠'}
+          </button>
+        </div>
+      )}
+
       <Table>
         <THead sticky={!compact}>
           <tr>
@@ -710,7 +942,7 @@ export function AccountsTable({
               </TH>
             )}
             <TH>账号</TH>
-            {providerName && <TH className="hidden md:table-cell">供应商</TH>}
+            {showProviderCol && <TH className="hidden md:table-cell">供应商</TH>}
             <TH>状态</TH>
             <TH className="text-right">积分</TH>
             {!compact && <TH className="hidden text-right lg:table-cell">成功 / 失败</TH>}
@@ -719,7 +951,8 @@ export function AccountsTable({
           </tr>
         </THead>
         <tbody>
-          {rows.map((a) => {
+          {(() => {
+            const renderRow = (a: Account) => {
             const s = accountStatus(a)
             const meta = STATUS_META[s]
             const recovery = recoveryText(a, s)
@@ -781,7 +1014,7 @@ export function AccountsTable({
                     </button>
                   </div>
                 </TD>
-                {providerName && (
+                {showProviderCol && providerName && (
                   <TD className="hidden md:table-cell md:px-2">
                     <div className="flex items-center gap-1.5">
                       <ProviderAvatar id={a.provider} name={providerName(a.provider)} size="sm" />
@@ -919,7 +1152,77 @@ export function AccountsTable({
                 </TD>
               </TR>
             )
-          })}
+            }
+
+            if (!grouped) return rows.map(renderRow)
+
+            return grouped.map((g) => {
+              const isCollapsed = collapsed.has(g.id)
+              const groupKeys = g.items.map((a) => `${a.realm}:${a.uid}`)
+              const groupCheckedCount = selectable ? groupKeys.filter((k) => selected.has(k)).length : 0
+              const groupAll = selectable && g.items.length > 0 && groupCheckedCount === g.items.length
+              const groupSome = selectable && groupCheckedCount > 0 && !groupAll
+              const dotColor = g.ok === g.items.length ? 'bg-[#30D158]' : g.ok > 0 ? 'bg-[#FF9F0A]' : 'bg-[#FF453A]'
+              return (
+                <Fragment key={`grp:${g.id}`}>
+                  <tr className="border-b border-black/[0.06] bg-black/[0.025] dark:border-white/[0.07] dark:bg-white/[0.03]">
+                    {selectable && (
+                      <td className="w-9 py-2 pr-0 pl-4 align-middle">
+                        <input
+                          type="checkbox"
+                          aria-label={`全选 ${g.name} 账号`}
+                          checked={groupAll}
+                          ref={(el) => {
+                            if (el) el.indeterminate = groupSome
+                          }}
+                          onChange={() => toggleSelectGroup(g.items)}
+                          className="accent-primary size-4 cursor-pointer rounded align-middle"
+                        />
+                      </td>
+                    )}
+                    <td colSpan={selectable ? totalCols - 1 : totalCols} className="px-4 py-2 align-middle">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => toggleGroup(g.id)}
+                          className="group/grp flex min-w-0 cursor-pointer items-center gap-2 text-left"
+                          aria-expanded={!isCollapsed}
+                        >
+                          {isCollapsed ? (
+                            <ChevronRight className="text-muted-foreground size-4 shrink-0 transition-transform" strokeWidth={1.75} />
+                          ) : (
+                            <ChevronDown className="text-muted-foreground size-4 shrink-0 transition-transform" strokeWidth={1.75} />
+                          )}
+                          <ProviderAvatar id={g.id} name={g.name} size="sm" />
+                          <span className="truncate text-[13px] font-semibold group-hover/grp:underline">{g.name}</span>
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
+                            <span className={cn('size-1.5 rounded-full', dotColor)} />
+                            {g.ok}/{g.items.length} 可用
+                          </span>
+                          {g.credits > 0 && (
+                            <span className="text-muted-foreground hidden font-sans text-xs tabular-nums sm:inline">
+                              合计 {fmtInt(g.credits)} 积分
+                            </span>
+                          )}
+                        </button>
+                        {onOpenProvider && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenProvider(g.id)}
+                            className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+                          >
+                            <span>管理</span>
+                            <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                  {!isCollapsed && g.items.map(renderRow)}
+                </Fragment>
+              )
+            })
+          })()}
         </tbody>
       </Table>
       <Dialog

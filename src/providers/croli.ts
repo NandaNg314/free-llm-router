@@ -1844,6 +1844,23 @@ export function filterAndNormalizeCroliModels(payload: unknown): ProviderModel[]
       || fallback?.model.maxOutput
       || 64_000
 
+    const rawFactor =
+      rec['price_factor']
+      ?? rec['priceFactor']
+      ?? rec['credit_multiplier']
+      ?? rec['creditMultiplier']
+      ?? rec['cost_multiplier']
+      ?? rec['costMultiplier']
+      ?? rec['multiplier']
+      ?? rec['rate']
+    let parsedFactor = typeof rawFactor === 'number' ? rawFactor : (typeof rawFactor === 'string' ? Number(rawFactor.replace(/^[x×]/i, '')) : Number.NaN)
+    if (!Number.isFinite(parsedFactor) && typeof rec['credits'] === 'string') {
+      const m = rec['credits'].match(/[x×]\s*([0-9.]+)/i)
+      if (m?.[1]) parsedFactor = Number(m[1])
+    }
+    const priceFactor = Number.isFinite(parsedFactor) && parsedFactor >= 0 ? parsedFactor : undefined
+    const isFree = rec['is_free'] === true || rec['isFree'] === true || priceFactor === 0
+
     rows.push({
       rank: fallback?.rank ?? 500,
       index,
@@ -1853,7 +1870,8 @@ export function filterAndNormalizeCroliModels(payload: unknown): ProviderModel[]
         contextWindow: ctx,
         maxOutput: maxOut,
         supportsImage: fallback?.model.supportsImage ?? true,
-        isFree: false,
+        isFree,
+        ...(priceFactor !== undefined ? { priceFactor } : {}),
         reasoningEfforts: fallback?.model.reasoningEfforts ?? ['low', 'medium', 'high'],
         defaultEffort: fallback?.model.defaultEffort ?? 'medium',
       },

@@ -1287,17 +1287,21 @@ function annotateModelEntry(
   const parts: string[] = []
   if (label !== undefined) parts.push(label)
   parts.push(rawName)
-  if (isFree) {
-    parts.push('免费')
-  } else {
-    // 上游的 credits 形如 `x0.21` 或 `x0.34 credits`，只取数值部分
-    const mu =
-      typeof entry.credits === 'string' ? entry.credits.match(/x\s*([0-9.]+)/i)?.[1] : undefined
-    if (mu !== undefined) {
-      parts.push(`×${mu}`)
-    } else if (typeof entry.priceFactor === 'number' && Number.isFinite(entry.priceFactor)) {
-      // 没有 `credits` 字符串的家（qoder / trae / lobsterai …）用数值倍率；0 = 免费
-      parts.push(entry.priceFactor === 0 ? '免费' : `×${formatPriceFactor(entry.priceFactor)}`)
+  // 若供应商展示名本身已含 `· x0.75` / `· ×0.8` / `· 免费`（如 Raccoon / Loomy），避免重复再拼一份倍率后缀
+  const alreadyHasPriceTag = /·\s*(?:免费|[x×]\s*[0-9.]+)/i.test(rawName)
+  if (!alreadyHasPriceTag) {
+    if (isFree) {
+      parts.push('免费')
+    } else {
+      // 上游的 credits 形如 `x0.21` 或 `x0.34 credits`，只取数值部分
+      const mu =
+        typeof entry.credits === 'string' ? entry.credits.match(/x\s*([0-9.]+)/i)?.[1] : undefined
+      if (mu !== undefined) {
+        parts.push(`×${mu}`)
+      } else if (typeof entry.priceFactor === 'number' && Number.isFinite(entry.priceFactor)) {
+        // 没有 `credits` 字符串的家（qoder / trae / lobsterai / raccoon / loomy …）用数值倍率；0 = 免费
+        parts.push(entry.priceFactor === 0 ? '免费' : `×${formatPriceFactor(entry.priceFactor)}`)
+      }
     }
   }
 
