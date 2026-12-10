@@ -1658,8 +1658,10 @@ test('Croli v2.0.5: trial 剩余重置次数展示、ops/home 附加可领任务
   const devList = await listCroliDevices(
     cred,
     new AbortController().signal,
-    (async (url: RequestInfo | URL) => {
+    (async (url: RequestInfo | URL, init?: RequestInit) => {
       assert.equal(String(url), 'https://api.croli.net/relay/api/device/list')
+      assert.equal(init?.method, 'POST', 'Croli /relay/api/device/list 必须走 POST（GET 返回 404）')
+      assert.equal(String(init?.body ?? ''), '{}')
       return new Response(
         JSON.stringify({
           devices: [

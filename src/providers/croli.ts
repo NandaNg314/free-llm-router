@@ -1509,7 +1509,7 @@ function normalizeDeviceItem(raw: unknown, currentDeviceId: string): CroliDevice
 }
 
 /**
- * 查询当前 Croli 账号名下已绑定的全部设备（`GET https://api.croli.net/relay/api/device/list`）。
+ * 查询当前 Croli 账号名下已绑定的全部设备（`POST https://api.croli.net/relay/api/device/list`）。
  * 用于在控制面板直接查看 3 台设备配额占用并移除失效旧设备，无需开启桌面端。
  */
 export async function listCroliDevices(
@@ -1532,12 +1532,14 @@ export async function listCroliDevices(
   const res = await croliSafeFetch(
     CROLI_DEVICE_LIST_URL,
     {
-      method: 'GET',
+      method: 'POST',
       headers: {
         Authorization: `Bearer ${clerkJwt}`,
         Accept: 'application/json',
+        'Content-Type': 'application/json',
         'User-Agent': CROLI_USER_AGENT,
       },
+      body: '{}',
       signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
     },
     fetchImpl,
