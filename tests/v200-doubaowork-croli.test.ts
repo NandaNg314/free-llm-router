@@ -1149,7 +1149,7 @@ test('Croli: balance() 404 → bootstrap 自动开户重查 & checkin() 每日�
                 status: 'active',
                 tasks: [
                   {
-                    id: 'task_checkin_1',
+                    id: 1,
                     key: 'daily-checkin',
                     status: checkedIn ? 'claimed' : 'available',
                   },
@@ -1172,6 +1172,8 @@ test('Croli: balance() 404 → bootstrap 自动开户重查 & checkin() 每日�
     }
 
     if (path === '/credits/v1/ops/checkin') {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      assert.strictEqual(payload['taskId'], 1, 'Rust 后端要求 taskId 必须是数字 i64，严禁强转成字符串 "1"')
       checkedIn = true
       return new Response(JSON.stringify({ data: { creditsAwarded: 100 } }), { status: 200 })
     }
@@ -1310,4 +1312,66 @@ test('Croli: PKCS#8 PEM/base64 私钥导入与 node:crypto 逐字节对拍 devic
     models.map((m) => m.id),
     ['gpt-6.1-sol', 'claude-opus-5.5'],
   )
+})
+
+test('🔴 Croli 防封红线与新号建档：设备名派生原生 DESKTOP-XXXXXXX（零第三方关键字），bootstrap 404 先 relay 建档再重试', async () => {
+  const { CROLI_DEFAULT_DEVICE_MODEL, deriveCroliDeviceName, fetchCroliBalanceDetail } = await import(
+    '../src/providers/croli.ts'
+  )
+
+  // ① 设备名防封红线：按 uid 确定性派生原生 Windows 主机名格式，不同号不同名，零第三方标识
+  const nameA1 = deriveCroliDeviceName('user_alpha_001')
+  const nameA2 = deriveCroliDeviceName('user_alpha_001')
+  const nameB = deriveCroliDeviceName('user_beta_002')
+  assert.equal(nameA1, nameA2)
+  assert.notEqual(nameA1, nameB)
+  assert.match(nameA1, /^DESKTOP-[A-Z0-9]{7}$/)
+  assert.ok(!/magpie|router|cloud|worker|node/i.test(nameA1))
+  assert.ok(!/magpie|router|cloud|worker|node/i.test(CROLI_DEFAULT_DEVICE_MODEL))
+
+  // ② 新号 balance 404 → 首次 bootstrap 404 account_not_found → 自动 relay 设备注册建档 → 二次 bootstrap 200 → 重查成功
+  const jwt = makeJwt({ sub: 'user_brand_new_123', exp: Math.floor(Date.now() / 1000) + 3600 })
+  const cred = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_brand_new' })
+  let registered = false
+  let bootstrapped = false
+  let registerPayload: Record<string, unknown> = {}
+
+  const res = await fetchCroliBalanceDetail(
+    cred,
+    new AbortController().signal,
+    (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(url)
+      if (u.endsWith('/credits/v1/account/balance')) {
+        if (!bootstrapped) {
+          return new Response(JSON.stringify({ code: 'account_not_found', message: 'account not found' }), { status: 404 })
+        }
+        return new Response(JSON.stringify({ balance: 500 }), { status: 200 })
+      }
+      if (u.endsWith('/credits/v1/account/bootstrap')) {
+        if (!registered) {
+          return new Response(JSON.stringify({ code: 'account_not_found', message: 'account not found' }), { status: 404 })
+        }
+        bootstrapped = true
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      if (u.endsWith('/relay/api/device/challenge')) {
+        return new Response(JSON.stringify({ challenge: 'ch_brand_new_01' }), { status: 200 })
+      }
+      if (u.endsWith('/relay/api/device/register')) {
+        registerPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        registered = true
+        return new Response(JSON.stringify({ success: true, deviceId: registerPayload['deviceId'] }), { status: 200 })
+      }
+      if (u.endsWith('/relay/api/relay/search')) {
+        return new Response(JSON.stringify({ data: [{ sk: 'csk_new_account_key_999', models: ['gpt-6.1-sol'] }] }), { status: 200 })
+      }
+      return new Response('unexpected', { status: 500 })
+    }) as typeof fetch,
+  )
+
+  assert.equal(res.balance, 500)
+  assert.equal(registerPayload['deviceName'], deriveCroliDeviceName('user_brand_new_123'))
+  assert.equal(registerPayload['deviceModel'], CROLI_DEFAULT_DEVICE_MODEL)
+  assert.equal(cred.extras['gatewayKey'], 'csk_new_account_key_999')
+  assert.equal(cred.extras['deviceRegistered'], 'true')
 })

@@ -2554,7 +2554,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const clientId = sessionString(saved.payload, 'clientId')
     const expectedState = sessionString(saved.payload, 'expectedState')
     try {
-      const { completeCroliOAuthLogin, croliProvider } = await import('./providers/croli.js')
+      const { completeCroliOAuthLogin, croliProvider, ensureCroliDeviceAndKey } = await import('./providers/croli.js')
       const credential = await completeCroliOAuthLogin(
         {
           callbackInput,
@@ -2565,7 +2565,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         },
         AbortSignal.timeout(20_000),
       )
-      // 新注册账号自动触发 404 → /credits/v1/account/bootstrap 开户并同步初始余额（非致命）
+      // 先完成原生设备注册 + relay/search 换取 csk_ 并把设备密钥一并持久化，避免重启后重复消耗 3 台设备名额
+      await ensureCroliDeviceAndKey(credential, AbortSignal.timeout(15_000)).catch(() => undefined)
+      // 再尝试查余额（新号自动触发 404 → /credits/v1/account/bootstrap 开户，失败不阻断登录）
       const initialBalance = await croliProvider
         .balance!(credential, AbortSignal.timeout(15_000))
         .catch(() => undefined)
@@ -5249,7 +5251,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           // ⚠️ **请求侧仍然接受裸名**（回退到默认供应商，见 `splitModelName`）：
           // 已有的客户端配置不会因为这个改动而失效，只是目录里不再列它。
           // 兼容与无歧义两件事分开处理 —— 目录负责「说清楚」，路由负责「不breaking」。
-          data.push(annotateModelEntry({ ...base, id: `${providerId}/${m.id}` }, providerId))
+          data.push(
+            annotateModelEntry(
+              { object: 'model', ...base, id: `${providerId}/${m.id}`, owned_by: providerId },
+              providerId,
+            ),
+          )
         }
       } catch (error) {
         // ⚠️ 逐家兜错：一家失败不该让整个目录 500（用户可能只想用另一家）

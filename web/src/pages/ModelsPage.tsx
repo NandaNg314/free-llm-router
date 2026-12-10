@@ -78,6 +78,8 @@ export function ModelsPage() {
     const m = new Map<string, string>([
       ['aggregate', '聚合路由'],
       ['unified', '统一别名'],
+      ['web', '联网工具'],
+      ['audio', '混元语音'],
     ])
     for (const p of providers.data?.providers ?? []) m.set(p.id, p.name)
     return m

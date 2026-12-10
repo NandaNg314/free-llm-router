@@ -78,10 +78,11 @@ export const CROLI_CHECKIN_TASK_KEY = 'daily-checkin'
 export const CROLI_FIRST_CHAT_TASK_KEY = 'daily-first-chat'
 export const CROLI_FIRST_CHAT_EVENT_KEY = 'agent_turn_completed'
 
-/** 已知下架/不可用模型黑名单（拉取在线目录时主动过滤）。 */
+/** 已知下架/不可用或非对话（生图）模型黑名单（拉取在线目录时主动过滤）。 */
 export const CROLI_EXCLUDED_MODEL_IDS: ReadonlySet<string> = new Set([
   'grok-4.6',
   'gpt-5.6-luna',
+  'bytedance-seed/seedream-5-5',
 ])
 
 /** 兜底核心稳定模型列表。 */
@@ -293,6 +294,21 @@ function fnv1a64Hex(input: string): string {
   }
   return `${h1.toString(16).padStart(16, '0')}${h2.toString(16).padStart(16, '0')}`
 }
+
+/** 按账号 uid 确定性派生原生 Windows 计算机名风格设备名（`DESKTOP-XXXXXXX`），绝不暴露第三方代理/路由器字样防风控封号。 */
+export function deriveCroliDeviceName(uid: string): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const hex = fnv1a64Hex(`croli-win-host:${uid || 'default'}`)
+  let suffix = ''
+  for (let i = 0; i < 7; i += 1) {
+    const byte = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+    suffix += alphabet[byte % alphabet.length]
+  }
+  return `DESKTOP-${suffix}`
+}
+
+/** 与 `CROLI_USER_AGENT`（Windows NT 10.0; Win64; x64）严格一致的桌面端设备型号标签。 */
+export const CROLI_DEFAULT_DEVICE_MODEL = 'Windows 11 (x64)'
 
 function cleanSecret(value: unknown): string {
   const str = typeof value === 'string' ? value.trim() : ''
@@ -1322,8 +1338,9 @@ export async function ensureCroliDeviceAndKey(
         signature: registerSignature,
         keyStorage: 'keychain',
         machineHash: device.machineHash,
-        deviceName: options.deviceName ?? 'Free-LLM-Router · Cloud',
-        deviceModel: options.deviceModel ?? 'Cloudflare Workers / Node.js',
+        // 防风控红线（croli-bridge #3）：严禁上报第三方路由器/插件名称，按账号稳定派生原生 Windows 机器名
+        deviceName: options.deviceName ?? deriveCroliDeviceName(credential.uid),
+        deviceModel: options.deviceModel ?? CROLI_DEFAULT_DEVICE_MODEL,
       }),
       signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
     },
@@ -2002,26 +2019,53 @@ export async function fetchCroliBalanceDetail(
 
   if (res.status === 404) {
     await res.body?.cancel().catch(() => {})
-    const bootRes = await croliSafeFetch(
-      CROLI_BOOTSTRAP_URL,
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${clerkJwt}`,
-          Accept: 'application/json',
-          'User-Agent': CROLI_USER_AGENT,
+    const doBootstrap = (): Promise<Response> =>
+      croliSafeFetch(
+        CROLI_BOOTSTRAP_URL,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${clerkJwt}`,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'User-Agent': CROLI_USER_AGENT,
+          },
+          body: '{}',
+          signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
         },
-        signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
-      },
-      fetchImpl,
-    )
-    const bootText = await bootRes.text().catch(() => '')
+        fetchImpl,
+      )
+
+    let bootRes = await doBootstrap()
+    let bootText = await bootRes.text().catch(() => '')
+
+    // 新号仅完成了 Clerk 注册、尚未在 api.croli.net/relay 侧建档时，bootstrap 会回 404 account_not_found：
+    // 先尝试完成一次原生设备注册 + relay/search 建档，再重试 bootstrap（并容忍后端异步建档延迟）。
+    if (!bootRes.ok && bootRes.status === 404) {
+      await ensureCroliDeviceAndKey(credential, signal, { fetchImpl }).catch(() => null)
+      bootRes = await doBootstrap()
+      bootText = await bootRes.text().catch(() => '')
+      // 若 bootstrap 仍回 404 但 relay 建档可能已在后台触发了初始化，直接补查一次 balance 兜底
+      if (!bootRes.ok && bootRes.status === 404) {
+        const probeRes = await doGet()
+        if (probeRes.ok) {
+          res = probeRes
+          bootRes = probeRes
+        } else {
+          await probeRes.body?.cancel().catch(() => {})
+        }
+      }
+    }
+
     if (!bootRes.ok) {
+      const isAccountNotFound = bootRes.status === 404 && /account_not_found|account not found/i.test(bootText)
       throw new CroliProviderError({
-        message: `Croli 账号未开通积分账户，自动 bootstrap 开户失败（HTTP ${bootRes.status}）：${bootText.slice(0, 200)}`,
+        message: isAccountNotFound
+          ? '该 Croli 新账号尚未在官方积分服务建档（account_not_found）：请先用此账号在官方 Croli 客户端或官网登录一次完成首次初始化，随后回到这里刷新余额即可'
+          : `Croli 账号未开通积分账户，自动 bootstrap 开户失败（HTTP ${bootRes.status}）：${bootText.slice(0, 200)}`,
         httpStatus: bootRes.status === 401 ? 401 : 404,
         retryable: bootRes.status >= 500,
-        code: 'croli_bootstrap_failed',
+        code: isAccountNotFound ? 'croli_account_not_found' : 'croli_bootstrap_failed',
         category: bootRes.status === 401 ? 'auth' : 'upstream',
       })
     }
@@ -2373,8 +2417,11 @@ export async function checkin(
       checkinAlreadyDone = true
       notes.push('暂不符合每日签到资格')
     } else {
-      const taskId = String(task['id'] ?? '').trim()
-      if (!taskId) {
+      const rawTaskId = task['id']
+      const taskIdStr = typeof rawTaskId === 'number' && Number.isFinite(rawTaskId)
+        ? String(rawTaskId)
+        : String(rawTaskId ?? '').trim()
+      if (!taskIdStr) {
         throw new CroliProviderError({
           message: 'Croli daily-checkin 任务缺少 id',
           httpStatus: 502,
@@ -2383,7 +2430,9 @@ export async function checkin(
           category: 'upstream',
         })
       }
-      const res = await croliOpsJson(CROLI_OPS_CHECKIN_URL, clerkJwt, 'POST', { taskId }, signal, fetchImpl)
+      // Rust 后端（serde）要求 taskId 为 i64 整数（如 1），严禁强转成字符串 "1" 否则报 HTTP 400
+      const taskIdPayload: number | string = /^\d+$/.test(taskIdStr) ? Number(taskIdStr) : taskIdStr
+      const res = await croliOpsJson(CROLI_OPS_CHECKIN_URL, clerkJwt, 'POST', { taskId: taskIdPayload }, signal, fetchImpl)
       const payload = unwrapOpsData(res.data)
       if (res.status === 409 || payload['alreadyCheckedIn'] === true) {
         checkinAlreadyDone = true
