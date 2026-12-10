@@ -3513,6 +3513,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         continue
       }
       const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
+      const beforeExtras = snapshotCredentialExtras(credential)
       try {
         const r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
         results.push({
@@ -3530,12 +3531,30 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           const at = Date.now()
           await pool.noteCheckinDone(account.uid, at).catch(() => {})
           await pool.noteSuccess(account.uid, at).catch(() => {})
+          // 领到新积分（如商汤 +3000 桌面奖励 / Croli +300）后立刻刷新余额快照，免用户再手动点刷新
+          if (r.gained > 0 && bound.capabilities.balance && bound.balance !== undefined) {
+            try {
+              const bal = await bound.balance(credential, AbortSignal.timeout(15_000))
+              await pool.updateBalance(account.uid, at, {
+                credits: bal.total,
+                expiring: bal.expiring,
+                earliestExpiry: bal.earliestExpiry,
+              })
+              await pool.clearHardIfRecovered(account.uid, bal.total, at).catch(() => {})
+            } catch {
+              // 余额刷新失败不影响已成功的签到与奖励结果
+            }
+          }
         }
       } catch (error) {
         results.push({
           uid: account.uid, provider: providerId, nickname: account.nickname,
           ok: false, detail: error instanceof Error ? error.message : String(error),
         })
+      } finally {
+        if (snapshotCredentialExtras(credential) !== beforeExtras) {
+          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+        }
       }
     }
     return json({
@@ -7039,6 +7058,7 @@ export async function runScheduledProviderCheckins(
     }
 
     try {
+      const beforeCheckinExtras = snapshotCredentialExtras(credential)
       let result: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
       try {
         result = await provider.checkin(credential, AbortSignal.timeout(30_000))
@@ -7050,6 +7070,10 @@ export async function runScheduledProviderCheckins(
           result = await provider.checkin(credential, AbortSignal.timeout(30_000))
         } else {
           throw err
+        }
+      } finally {
+        if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
+          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
         }
       }
 

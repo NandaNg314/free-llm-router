@@ -122,17 +122,72 @@ export const RACCOON_QR_STATUS = {
 } as const
 
 /**
- * 客户端平台标识（对齐桌面端 v1.1.0 实证抓取：`desktop-windows-x64`）。
+ * 客户端平台标识（对齐官方桌面端 v1.3.0：`desktop-windows-x64`）。
  *
- * `desktop/v1/login/points/grant` 与 `office/v3/setting_info` 均依赖桌面客户端头族。
+ * `desktop/v1/login/points/grant`、`office/v3/setting_info` 与 `llm/v2/chat/completions`
+ * 均强依赖官方桌面端头族，缺失或裸发 Node `undici` UA 易触发 `200109` 非官方客户端风控。
  */
 export const RACCOON_CLIENT_PLATFORM = 'desktop-windows-x64'
-/** 客户端版本（带 `v` 前缀，升级至 v1.1.0）。 */
-export const RACCOON_CLIENT_VERSION = 'v1.1.0'
+/** 客户端版本（带 `v` 前缀，对齐官方桌面端 v1.3.0）。 */
+export const RACCOON_CLIENT_VERSION = 'v1.3.0'
 /** 客户端包名标识。 */
 export const RACCOON_CLIENT_NAME = '@raccoon/office-desktop'
 /** 客户端发行渠道标识。 */
 export const RACCOON_CLIENT_CHANNEL = 'official'
+/** Windows 桌面端系统版本号（对齐 Electron `process.getSystemVersion()`）。 */
+export const RACCOON_CLIENT_OS_VERSION = '10.0.26100'
+/** 桌面端 Web/业务接口 User-Agent（替代默认 `undici`，消除机器人特征）。 */
+export const RACCOON_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Raccoon/1.3.0 Chrome/136.0.0.0 Electron/36.0.0 Safari/537.36'
+/** 官方桌面端 1.3.0 内嵌 `box-agent`（Python 3.12.13 + openai-python 2.8.0）对话请求 UA。 */
+export const RACCOON_OPENAI_PYTHON_VERSION = '2.8.0'
+export const RACCOON_CPYTHON_VERSION = '3.12.13'
+export const RACCOON_CHAT_USER_AGENT = `AsyncOpenAI/Python ${RACCOON_OPENAI_PYTHON_VERSION}`
+
+/** 商汤非官方客户端/异常调用临时限制业务码（HTTP 429 + code 200109，需长时静默冷却防越锤越封）。 */
+export const RACCOON_RISK_RESTRICTED_CODE = 200109
+
+/** 商汤专用 ProviderError，向网关传递结构化风控码（如 `raccoon_risk_restricted`）。 */
+export class RaccoonProviderError extends ProviderError {
+  readonly code: string
+
+  constructor(input: {
+    message: string
+    httpStatus?: number
+    retryable?: boolean
+    code: string
+  }) {
+    super({
+      provider: 'raccoon',
+      message: input.message,
+      httpStatus: input.httpStatus,
+      retryable: input.retryable,
+    })
+    this.name = 'RaccoonProviderError'
+    this.code = input.code
+  }
+}
+
+/** 识别商汤 `200109` 异常调用/非官方客户端风控限制响应。 */
+export function isRaccoonRiskRestrictedError(status: number, text: string): boolean {
+  if (status !== 429 && status !== 403) return false
+  if (text.includes(String(RACCOON_RISK_RESTRICTED_CODE))) return true
+  if (/非官方客户端|检测到异常调用|账号已临时限制/.test(text)) return true
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    const errObj = typeof parsed?.error === 'object' && parsed.error !== null
+      ? parsed.error as Record<string, unknown>
+      : undefined
+    for (const candidate of [parsed?.code, errObj?.code]) {
+      if (candidate !== undefined && candidate !== null && String(candidate).trim() === String(RACCOON_RISK_RESTRICTED_CODE)) {
+        return true
+      }
+    }
+  } catch {
+    // 非 JSON 忽略
+  }
+  return false
+}
 
 /** 一次性登录奖励的默认额度（服务端未在 popup 里给出时兜底）。 */
 export const RACCOON_LOGIN_REWARD_POINTS = 3000
@@ -149,7 +204,7 @@ export const RACCOON_IAM_CONFIRM_REQUIRED_CODE = 200901
 // ── 请求头 ──────────────────────────────────────────────────────────
 
 /**
- * 业务端点请求头（含最新 v1.1.0 桌面端完整头族）。
+ * 业务端点请求头（含 v1.3.0 官方桌面端完整头族与桌面 UA，杜绝裸发 Node `undici`）。
  */
 export function raccoonHeaders(
   credential: Pick<ProviderCredential, 'accessToken' | 'extras'>,
@@ -159,12 +214,16 @@ export function raccoonHeaders(
     Accept: opts.accept ?? 'application/json',
     'Content-Type': 'application/json',
     Authorization: `Bearer ${credential.accessToken}`,
-    // 个人账号为空串；客户端总是发送该头
-    'X-Org-Code': credential.extras['orgCode'] ?? '',
+    'User-Agent': RACCOON_DESKTOP_USER_AGENT,
+    // 个人账号在 points/v1、points/v2 与 desktop/v1 均不得传 'personal'，归一化为空串
+    'X-Org-Code': credential.extras['orgCode'] && credential.extras['orgCode'] !== 'personal'
+      ? credential.extras['orgCode']
+      : '',
     'X-Raccoon-Language': 'zh',
     'X-Client-Version': RACCOON_CLIENT_VERSION,
     'X-Client-Name': RACCOON_CLIENT_NAME,
     'X-Client-Channel': RACCOON_CLIENT_CHANNEL,
+    'X-Client-OS-Version': RACCOON_CLIENT_OS_VERSION,
   }
   const platform = opts.platform ?? RACCOON_CLIENT_PLATFORM
   if (platform.length > 0) headers['X-Client-Platform'] = platform
@@ -174,6 +233,30 @@ export function raccoonHeaders(
     headers['X-RACCOON-Title'] = encodeRaccoonTitleHeader(opts.title)
   }
   return headers
+}
+
+/**
+ * 对话端点专用请求头（严格对齐官方桌面端 v1.3.0 内嵌 `box-agent 1.0.7` / `AsyncOpenAI/Python 2.8.0` 头族，
+ * 规避商汤 `200109`「检测到异常调用或非官方客户端访问」风控拦截）。
+ */
+export function raccoonChatHeaders(
+  credential: Pick<ProviderCredential, 'accessToken' | 'extras'>,
+  opts: { title?: string } = {},
+): Record<string, string> {
+  const base = raccoonHeaders(credential, { accept: 'application/json', title: opts.title })
+  return {
+    ...base,
+    'User-Agent': RACCOON_CHAT_USER_AGENT,
+    'X-Stainless-Lang': 'python',
+    'X-Stainless-Package-Version': RACCOON_OPENAI_PYTHON_VERSION,
+    'X-Stainless-OS': 'Windows',
+    'X-Stainless-Arch': 'x64',
+    'X-Stainless-Runtime': 'CPython',
+    'X-Stainless-Runtime-Version': RACCOON_CPYTHON_VERSION,
+    'X-Stainless-Async': 'async:asyncio',
+    'x-stainless-retry-count': '0',
+    'x-stainless-read-timeout': '1200.0',
+  }
 }
 
 /**
@@ -1027,10 +1110,7 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   await ensureRaccoonIamConfirm(credential, request.signal)
 
   const titleHeader = extractRaccoonTitleHeader(request.body)
-  const headers = raccoonHeaders(credential, { accept: 'text/event-stream' })
-  if (titleHeader !== undefined) {
-    headers['X-RACCOON-Title'] = titleHeader
-  }
+  const headers = raccoonChatHeaders(credential, { title: titleHeader })
 
   const sendOnce = async (payloadBody: string): Promise<Response> => {
     try {
@@ -1086,6 +1166,17 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
         response = await sendOnce(prepareRaccoonBody(currentBodyObj, request.model))
         continue
       }
+    }
+
+    // ③ 命中 200109（检测到异常调用或非官方客户端访问，账号临时限制数小时）：
+    //    必须标记为结构化风控码交由网关写入 restricted 长时静默冷却并切号，绝不每分钟重锤升级成永封。
+    if (isRaccoonRiskRestrictedError(response.status, text)) {
+      throw new RaccoonProviderError({
+        code: 'raccoon_risk_restricted',
+        httpStatus: 429,
+        retryable: true,
+        message: `Raccoon 触发临时风控限制 [200109]（已自动隔离冷却并切换其他账号）：${text.slice(0, 240) || '(空响应)'}`,
+      })
     }
 
     throw new ProviderError({
@@ -1196,13 +1287,36 @@ export interface RaccoonGrantResult {
 export async function grantLoginReward(
   credential: ProviderCredential,
   signal: AbortSignal,
+  fetcher?: typeof fetch,
 ): Promise<RaccoonGrantResult> {
-  const envelope = await raccoonRequestOk(
-    credential,
-    `${RACCOON_DESKTOP_PREFIX}/login/points/grant`,
-    { method: 'POST' },
-    signal,
-  )
+  const envelope = fetcher === undefined
+    ? await raccoonRequestOk(
+        credential,
+        `${RACCOON_DESKTOP_PREFIX}/login/points/grant`,
+        { method: 'POST' },
+        signal,
+      )
+    : await (async (): Promise<RaccoonEnvelope> => {
+        await ensureRaccoonIamConfirm(credential, signal, { fetcher })
+        const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_DESKTOP_PREFIX}/login/points/grant`, {
+          method: 'POST',
+          headers: raccoonHeaders(credential),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+        })
+        const parsed = await response.json().catch(() => undefined)
+        const env = parseEnvelope(parsed, response.status)
+        if (!response.ok || env.code !== 0) {
+          throw new ProviderError({
+            provider: 'raccoon',
+            httpStatus: response.status,
+            message: envelopeError(env, '领取桌面端登录奖励失败', '/login/points/grant'),
+          })
+        }
+        return env
+      })()
+
+  // 无论本次首次发放还是此前已领（幂等），都写入标记避免后续重复打写端点
+  credential.extras['loginRewardClaimed'] = 'true'
 
   // ⚠️ 幂等判据是响应体的 `granted`，**不是** HTTP 状态码
   // （重复领取同样返回 200）。
@@ -1218,7 +1332,7 @@ export async function grantLoginReward(
     ? envelope.data.popup as Record<string, unknown>
     : undefined
   const points = readNumber(popup?.points) ?? RACCOON_LOGIN_REWARD_POINTS
-  return { granted: true, points, detail: `已领取桌面端登录奖励 ${points} 积分` }
+  return { granted: true, points, detail: `已领取桌面端登录奖励 +${points} 积分` }
 }
 
 /**
@@ -1250,12 +1364,38 @@ function parseBillTimestampMs(item: Record<string, unknown>): number | undefined
 }
 
 /**
- * 每日 300 积分签到。
+ * 商汤 Raccoon 积分领取与每日状态核查：
  *
- * 1. 带桌面端完整请求头调用 `GET /api/web/office/v3/setting_info`，触发服务端当日 300 积分入账；
- * 2. 查询 `GET /api/web/points/v2/bills?type=income&paging.limit=50&paging.offset=0` 核对今日 `daily_grant` 记录。
+ * 1. **阶段 1（一次性桌面端登录奖励 +3000，纯 HTTP 免验证码）**：
+ *    若凭据尚未打标 `loginRewardClaimed === 'true'`，幂等调用
+ *    `POST /api/web/desktop/v1/login/points/grant` 自动补领 3000 积分并写入标记；
+ * 2. **阶段 2（每日 +300 积分状态核查，零假阳性）**：
+ *    调用 `GET /api/web/office/v3/setting_info` 读取 `daily_point_claim`：
+ *    - 命中新版显式滑块领取机制时：仅 `status === 'claimed'` 才认定今日 300 已领；
+ *      `status === 'claimable'` 如实提示需前往 xiaohuanxiong.com 手动完成阿里云滑块领取，绝不虚报 +300；
+ *    - 未灰度老账号（无 `daily_point_claim`）回落查 `/api/web/points/v2/bills?type=income`，
+ *      仅真实核对到今日 `daily_grant` 账单才计入收益。
  */
 async function checkin(credential: ProviderCredential, signal: AbortSignal): Promise<CheckinResult> {
+  const notes: string[] = []
+  let desktopGained = 0
+  let desktopClaimed = credential.extras['loginRewardClaimed'] === 'true'
+
+  // ── 阶段 1：一次性桌面端登录奖励（+3000，免验证码，幂等） ──
+  if (!desktopClaimed) {
+    try {
+      const rewardRes = await grantLoginReward(credential, signal)
+      desktopClaimed = true
+      if (rewardRes.granted && rewardRes.points > 0) {
+        desktopGained = rewardRes.points
+        notes.push(`已领取桌面端登录奖励 +${desktopGained} 积分`)
+      }
+    } catch {
+      // 桌面端奖励接口偶发失败不阻断后续每日状态检查
+    }
+  }
+
+  // ── 阶段 2：查询 setting_info 与每日 300 积分领取状态 ──
   const beforeMs = Date.now()
   const settingEnvelope = await raccoonRequestOk(
     credential,
@@ -1264,6 +1404,46 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
     signal,
   )
 
+  const settingData = settingEnvelope.data ?? {}
+  const rawDailyClaim = settingData.daily_point_claim
+  const dailyClaim = typeof rawDailyClaim === 'object' && rawDailyClaim !== null && !Array.isArray(rawDailyClaim)
+    ? rawDailyClaim as Record<string, unknown>
+    : undefined
+
+  // 分支 A：商汤新版显式领取机制（需网页端阿里云滑块人机验证）
+  if (dailyClaim !== undefined && dailyClaim.enabled !== false) {
+    const claimStatus = typeof dailyClaim.status === 'string' ? dailyClaim.status.trim().toLowerCase() : ''
+    const claimPoints = readNumber(dailyClaim.points) ?? RACCOON_DAILY_GRANT_POINTS
+
+    if (claimStatus === 'claimed') {
+      notes.push(`今日 ${claimPoints} 每日积分已领取`)
+      if (desktopGained > 0) {
+        return {
+          alreadyDone: false,
+          gained: desktopGained,
+          detail: notes.join('；'),
+        }
+      }
+      return {
+        alreadyDone: true,
+        gained: 0,
+        detail: `${notes.join('；')}${desktopClaimed ? '（桌面端登录奖励已领）' : ''}`,
+      }
+    }
+
+    // status === 'claimable' 或其它未领状态：纯后端无法代过阿里云滑块，如实汇报、绝不虚报 +300
+    notes.push(
+      `今日 ${claimPoints} 每日积分需前往商汤小浣熊官网（xiaohuanxiong.com）手动完成滑块领取`
+        + (desktopGained === 0 && desktopClaimed ? '（一次性 +3000 桌面端登录奖励已领）' : ''),
+    )
+    return {
+      alreadyDone: false,
+      gained: desktopGained,
+      detail: notes.join('；'),
+    }
+  }
+
+  // 分支 B：未灰度老账号（无 daily_point_claim 字段）回落核对今日收入账单
   const todayKey = shanghaiDateKey(beforeMs)
   let dailyPoints: number | undefined
   let todayBillFound = false
@@ -1298,27 +1478,36 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
       }
     }
   } catch {
-    // 账单校验失败不影响 setting_info 已成功的触发结果
+    // 账单查询失败不抛出，按未核实处理
   }
 
-  const settingData = settingEnvelope.data ?? {}
   const settingPoints = readNumber(settingData.daily_points ?? settingData.daily_grant_points)
-  const gainedPoints = dailyPoints ?? (settingPoints !== undefined && settingPoints > 0 ? settingPoints : RACCOON_DAILY_GRANT_POINTS)
+  const verifiedDailyPoints = dailyPoints ?? (settingPoints !== undefined && settingPoints > 0 ? settingPoints : RACCOON_DAILY_GRANT_POINTS)
 
-  if (billCreatedBeforeCall) {
+  if (todayBillFound && !billCreatedBeforeCall) {
+    notes.push(`已确认今日每日积分 +${verifiedDailyPoints} 积分`)
     return {
-      alreadyDone: true,
-      gained: 0,
-      detail: `今日 Raccoon 每日积分（${gainedPoints} 分）已入账，幂等命中`,
+      alreadyDone: false,
+      gained: desktopGained + verifiedDailyPoints,
+      detail: notes.join('；'),
     }
   }
 
+  if (billCreatedBeforeCall) {
+    notes.push(`今日 Raccoon 每日积分（${verifiedDailyPoints} 分）已入账`)
+    return {
+      alreadyDone: desktopGained === 0,
+      gained: desktopGained,
+      detail: notes.join('；'),
+    }
+  }
+
+  // 未在账单核实到今日 daily_grant：不凭空虚报 +300
+  notes.push('账单暂未发现今日每日积分入账（如官方已开启滑块领取，请前往 xiaohuanxiong.com 手动领取）')
   return {
     alreadyDone: false,
-    gained: gainedPoints,
-    detail: todayBillFound
-      ? `已通过桌面端 setting_info 触发并确认每日签到 +${gainedPoints} 积分`
-      : `已调用桌面端 setting_info 触发每日积分签到（预期 +${gainedPoints} 积分）`,
+    gained: desktopGained,
+    detail: notes.join('；'),
   }
 }
 
@@ -1814,17 +2003,25 @@ export async function enrichRaccoonCredential(
   // ⚠️ 优先用服务端的 `id` 作 uid —— 它比 JWT 的 `sub` 更稳定
   // （`src/raccoon-oauth.ts:330-355`）。
   const nextUid = userId !== '' ? userId : credential.uid
-  return {
+  const enriched: ProviderCredential = {
     ...credential,
     uid: nextUid,
     nickname: name !== '' ? name : credential.nickname,
     extras: {
       ...credential.extras,
-      ...(officeIdentity === '' ? {} : { orgCode: officeIdentity }),
+      ...(officeIdentity === '' || officeIdentity === 'personal' ? {} : { orgCode: officeIdentity }),
       ...(phone === '' ? {} : { phone }),
       ...(userId === '' ? {} : { userId }),
     },
   }
+
+  // 新扫码入库时顺手自动领取一次性「桌面端登录奖励」（+3000 积分，纯 HTTP 幂等免验证）；
+  // 失败绝不阻断正常登录，后续仍可在签到时补领。
+  if (enriched.extras['loginRewardClaimed'] !== 'true') {
+    await grantLoginReward(enriched, signal, fetcher).catch(() => undefined)
+  }
+
+  return enriched
 }
 
 /**

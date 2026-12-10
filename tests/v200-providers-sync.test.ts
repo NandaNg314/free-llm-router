@@ -197,17 +197,20 @@ test('红线校验：本次升级的 12 个供应商源码零 node:* 导入且�
 
 // ─────────────────── 1. Raccoon 升级验证 ───────────────────
 
-test('raccoon：升级桌面客户端头为 v1.1.0 + desktop-windows-x64 + @raccoon/office-desktop + official', () => {
+test('raccoon：升级桌面客户端头为 v1.3.0 + desktop-windows-x64 + @raccoon/office-desktop + official', () => {
   assert.equal(RACCOON_CLIENT_PLATFORM, 'desktop-windows-x64')
-  assert.equal(RACCOON_CLIENT_VERSION, 'v1.1.0')
+  assert.equal(RACCOON_CLIENT_VERSION, 'v1.3.0')
   assert.equal(RACCOON_CLIENT_NAME, '@raccoon/office-desktop')
   assert.equal(RACCOON_CLIENT_CHANNEL, 'official')
 
   const headers = raccoonHeaders({ accessToken: 'tok-1', extras: { orgCode: 'org-1', deviceId: 'dev-1' } })
   assert.equal(headers['X-Client-Platform'], 'desktop-windows-x64')
-  assert.equal(headers['X-Client-Version'], 'v1.1.0')
+  assert.equal(headers['X-Client-Version'], 'v1.3.0')
   assert.equal(headers['X-Client-Name'], '@raccoon/office-desktop')
   assert.equal(headers['X-Client-Channel'], 'official')
+  assert.equal(headers['X-Client-OS-Version'], '10.0.26100')
+  assert.ok(headers['User-Agent']?.includes('Raccoon/1.3.0'))
+  assert.ok(!headers['User-Agent']?.toLowerCase().includes('undici'))
   assert.equal(headers['X-Client-Device-ID'], 'dev-1')
 })
 
@@ -304,11 +307,124 @@ test('raccoon：打通每日 300 积分签到（setting_info + points/v2/bills?t
     assert.ok(seenUrls.some((u) => u.endsWith('/api/web/office/v3/setting_info')))
     assert.ok(seenUrls.some((u) => u.includes('/api/web/points/v2/bills?type=income')))
     assert.equal(settingHeaders['x-client-platform'], 'desktop-windows-x64')
-    assert.equal(settingHeaders['x-client-version'], 'v1.1.0')
+    assert.equal(settingHeaders['x-client-version'], 'v1.3.0')
 
     const rewardStatus = await fetchLoginRewardStatus(cred, new AbortController().signal)
     assert.equal(rewardStatus.claimed, true)
     assert.equal(rewardStatus.points, 3000)
+  })
+})
+
+test('raccoon：自动补领一次性桌面端 +3000 登录奖励且 daily_point_claim=claimable 不虚报 +300', async () => {
+  resetRaccoonIamConfirmCacheForTest()
+  const jwt = makeUnsignedJwt({ sub: 'u-grant-3000', iss: 'https://xiaohuanxiong.com/auth', exp: 2_000_000_000 })
+  const cred = raccoonProvider.parseCredential({
+    access_token: jwt,
+    user_id: '8359829',
+    office_identity: 'personal',
+  })
+
+  let grantCalls = 0
+  let grantOrgHeader = ''
+  let claimStatus = 'claimable'
+
+  await withMockFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/api/web/desktop/v1/login/points/grant')) {
+      grantCalls += 1
+      grantOrgHeader = new Headers(init?.headers).get('x-org-code') ?? ''
+      return jsonResponse({
+        code: 0,
+        data: {
+          granted: grantCalls === 1,
+          popup: grantCalls === 1 ? { points: 3000 } : undefined,
+        },
+      })
+    }
+    if (url.includes('/api/web/office/v3/setting_info')) {
+      return jsonResponse({
+        code: 0,
+        data: {
+          daily_point_claim: {
+            enabled: true,
+            status: claimStatus,
+            points: 300,
+            business_date_timestamp: Date.now(),
+          },
+        },
+      })
+    }
+    return jsonResponse({ code: 0, data: {} })
+  }) as unknown as typeof fetch, async () => {
+    // 1. 首次签到：成功领到桌面端 +3000，且识别出每日 300 待官网滑块领取（绝不虚报 3300）
+    const first = await raccoonProvider.checkin!(cred, new AbortController().signal)
+    assert.equal(grantCalls, 1)
+    assert.equal(grantOrgHeader, '', '个人账号不得发送 X-Org-Code: personal')
+    assert.equal(cred.extras['loginRewardClaimed'], 'true')
+    assert.equal(first.alreadyDone, false)
+    assert.equal(first.gained, 3000)
+    assert.ok(first.detail.includes('3000'))
+    assert.ok(first.detail.includes('滑块'))
+
+    // 2. 再次签到：已打标不再重打 login/points/grant，且 claimable 时如实返回 gained=0（零假阳性）
+    const second = await raccoonProvider.checkin!(cred, new AbortController().signal)
+    assert.equal(grantCalls, 1, '已打标 loginRewardClaimed 后不得重复调用写端点')
+    assert.equal(second.alreadyDone, false)
+    assert.equal(second.gained, 0)
+    assert.ok(second.detail.includes('滑块'))
+
+    // 3. 用户在官网手动过滑块领完后（status=claimed）：如实返回 alreadyDone=true, gained=0
+    claimStatus = 'claimed'
+    const third = await raccoonProvider.checkin!(cred, new AbortController().signal)
+    assert.equal(third.alreadyDone, true)
+    assert.equal(third.gained, 0)
+    assert.ok(third.detail.includes('已领取'))
+  })
+})
+
+test('raccoon：chat() 完整携带 v1.3.0 box-agent 防风控头族并在命中 200109 时抛出结构化隔离错误', async () => {
+  resetRaccoonIamConfirmCacheForTest()
+  const jwt = makeUnsignedJwt({ sub: 'u-risk-200109', iss: 'https://xiaohuanxiong.com/auth', exp: 2_000_000_000 })
+  const cred = raccoonProvider.parseCredential({ access_token: jwt, user_id: '8359829', office_identity: 'personal' })
+  let capturedHeaders: Record<string, string> = {}
+
+  await withMockFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/api/web/llm/v2/chat/completions')) {
+      capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries())
+      return new Response(
+        JSON.stringify({
+          code: 200109,
+          message: '检测到异常调用或非官方客户端访问，账号已临时限制使用，限制将在几小时后自动解除',
+        }),
+        { status: 429, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    return jsonResponse({ code: 0, data: {} })
+  }) as unknown as typeof fetch, async () => {
+    let caught: unknown = null
+    try {
+      await raccoonProvider.chat(cred, {
+        model: 'sn-glm-5-3',
+        body: { model: 'sn-glm-5-3', messages: [{ role: 'user', content: 'hi' }] },
+        signal: new AbortController().signal,
+      })
+    } catch (err) {
+      caught = err
+    }
+    assert.equal(capturedHeaders['user-agent'], 'AsyncOpenAI/Python 2.8.0')
+    assert.equal(capturedHeaders['x-stainless-lang'], 'python')
+    assert.equal(capturedHeaders['x-stainless-package-version'], '2.8.0')
+    assert.equal(capturedHeaders['x-stainless-os'], 'Windows')
+    assert.equal(capturedHeaders['x-stainless-arch'], 'x64')
+    assert.equal(capturedHeaders['x-stainless-runtime'], 'CPython')
+    assert.equal(capturedHeaders['x-stainless-runtime-version'], '3.12.13')
+    assert.equal(capturedHeaders['x-client-version'], 'v1.3.0')
+    assert.equal(capturedHeaders['x-client-os-version'], '10.0.26100')
+    assert.equal(capturedHeaders['x-org-code'], '')
+    assert.ok(caught instanceof Error)
+    assert.equal((caught as { code?: string }).code, 'raccoon_risk_restricted')
+    assert.equal((caught as { httpStatus?: number }).httpStatus, 429)
   })
 })
 

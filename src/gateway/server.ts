@@ -3406,7 +3406,10 @@ export async function handleProviderChat(input: {
       //
       // 修法：把 `ProviderError` 的原始 message 交给 `classify()`（它本来就是
       // 按文本解析业务码的），只有**确实解析不出业务码**时才退回传输层语义。
-      if (providerId === 'croli' && pe?.code === 'croli_account_banned') {
+      if (
+        (providerId === 'croli' && pe?.code === 'croli_account_banned')
+        || (providerId === 'raccoon' && pe?.code === 'raccoon_risk_restricted')
+      ) {
         await pool
           .applyFailure({
             uid: picked.uid,
@@ -3415,7 +3418,11 @@ export async function handleProviderChat(input: {
             now: Date.now(),
           })
           .catch(logPoolError('applyFailure'))
-        lastError = { status: 403, message, kind: 'account_banned' }
+        lastError = {
+          status: providerId === 'croli' ? 403 : 429,
+          message,
+          kind: providerId === 'croli' ? 'account_banned' : 'risk_restricted',
+        }
         continue
       }
 
