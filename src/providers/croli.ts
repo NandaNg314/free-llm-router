@@ -310,8 +310,35 @@ export function deriveCroliDeviceName(uid: string): string {
   return `DESKTOP-${suffix}`
 }
 
-/** 与 `CROLI_USER_AGENT`（Windows NT 10.0; Win64; x64）严格一致的桌面端设备型号标签。 */
-export const CROLI_DEFAULT_DEVICE_MODEL = 'Windows 11 (x64)'
+/**
+ * 真实 Windows PC 注册表 `HARDWARE\DESCRIPTION\System\BIOS\SystemProductName` 机型池。
+ * 官方 Windows `croli-server.exe` 直接读取该注册表键值作为 `deviceModel` 上报，
+ * 而非 `Windows 11 (x64)` 这类手工拼接 OS 字符串。
+ */
+export const CROLI_REAL_DEVICE_MODELS: readonly string[] = Object.freeze([
+  'ThinkBook 16 G6+ IRL',
+  'XPS 13 9340',
+  'HP EliteBook 840 G10',
+  'ROG Strix G614JV',
+  '21KHCTO1WW',
+  'MS-7D75',
+  'B650M MORTAR WIFI',
+  'Precision 5680',
+  'Zenbook UX3405MA',
+  'Surface Laptop 5',
+  'Latitude 7440',
+  'System Product Name',
+])
+
+/** 兜底默认硬件型号（与 Windows 常见 OEM 主板注册表原值一致）。 */
+export const CROLI_DEFAULT_DEVICE_MODEL = 'System Product Name'
+
+/** 按账号 `uid` 确定性派生真实 Windows PC `SystemProductName` 硬件型号，做到多号异机、与官方客户端一致。 */
+export function deriveCroliDeviceModel(uid: string): string {
+  const hex = fnv1a64Hex(`croli-win-model:${uid || 'default'}`)
+  const idx = Number.parseInt(hex.slice(0, 8), 16) % CROLI_REAL_DEVICE_MODELS.length
+  return CROLI_REAL_DEVICE_MODELS[idx] ?? CROLI_DEFAULT_DEVICE_MODEL
+}
 
 function cleanSecret(value: unknown): string {
   const str = typeof value === 'string' ? value.trim() : ''
@@ -1424,9 +1451,9 @@ export async function ensureCroliDeviceAndKey(
             signature: registerSignature,
             keyStorage: 'keychain',
             machineHash: device.machineHash,
-            // 防风控红线（croli-bridge #3）：严禁上报第三方路由器/插件名称，按账号稳定派生原生 Windows 机器名
+            // 防风控红线（croli-bridge #3）：严禁上报第三方路由器/插件名称，按账号稳定派生原生 Windows 主机名与真实 BIOS 机型
             deviceName: options.deviceName ?? deriveCroliDeviceName(credential.uid),
-            deviceModel: options.deviceModel ?? CROLI_DEFAULT_DEVICE_MODEL,
+            deviceModel: options.deviceModel ?? deriveCroliDeviceModel(credential.uid),
           }),
           signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
         },

@@ -85,7 +85,7 @@ import {
   type AggregateCandidate,
   type ProviderCatalog,
 } from './aggregate.js'
-import { snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
+import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
 import { hasCroliClerkJwt, probeCroliFreeTrial } from '../providers/croli.js'
 import type { LoginCredential } from '../upstream/auth.js'
@@ -3406,7 +3406,20 @@ export async function handleProviderChat(input: {
       //
       // 修法：把 `ProviderError` 的原始 message 交给 `classify()`（它本来就是
       // 按文本解析业务码的），只有**确实解析不出业务码**时才退回传输层语义。
-      const isProviderErr = pe?.name === 'ProviderError'
+      if (providerId === 'croli' && pe?.code === 'croli_account_banned') {
+        await pool
+          .applyFailure({
+            uid: picked.uid,
+            kind: 'restricted',
+            reason: message.slice(0, 200),
+            now: Date.now(),
+          })
+          .catch(logPoolError('applyFailure'))
+        lastError = { status: 403, message, kind: 'account_banned' }
+        continue
+      }
+
+      const isProviderErr = error instanceof ProviderError || pe?.name === 'ProviderError'
       if (isProviderErr) {
         const c = classify(peStatus, message)
         // ⚠️ **解析不出业务码时保留 provider 的原文**（实测缺陷）。

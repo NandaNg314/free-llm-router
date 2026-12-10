@@ -1314,20 +1314,29 @@ test('Croli: PKCS#8 PEM/base64 私钥导入与 node:crypto 逐字节对拍 devic
   )
 })
 
-test('🔴 Croli 防封红线与新号建档：设备名派生原生 DESKTOP-XXXXXXX（零第三方关键字），bootstrap 404 先 relay 建档再重试', async () => {
-  const { CROLI_DEFAULT_DEVICE_MODEL, deriveCroliDeviceName, fetchCroliBalanceDetail } = await import(
-    '../src/providers/croli.ts'
-  )
+test('🔴 Croli 防封红线与新号建档：设备名/机型派生真实 Windows 主机名与 BIOS 机型（零第三方关键字），bootstrap 404 先 relay 建档再重试', async () => {
+  const {
+    CROLI_DEFAULT_DEVICE_MODEL,
+    CROLI_REAL_DEVICE_MODELS,
+    deriveCroliDeviceModel,
+    deriveCroliDeviceName,
+    fetchCroliBalanceDetail,
+  } = await import('../src/providers/croli.ts')
 
-  // ① 设备名防封红线：按 uid 确定性派生原生 Windows 主机名格式，不同号不同名，零第三方标识
+  // ① 设备名与机型防封红线：按 uid 确定性派生原生 Windows 主机名 + 真实 BIOS SystemProductName，零第三方/伪造 OS 标识
   const nameA1 = deriveCroliDeviceName('user_alpha_001')
   const nameA2 = deriveCroliDeviceName('user_alpha_001')
   const nameB = deriveCroliDeviceName('user_beta_002')
+  const modelA1 = deriveCroliDeviceModel('user_alpha_001')
+  const modelA2 = deriveCroliDeviceModel('user_alpha_001')
   assert.equal(nameA1, nameA2)
   assert.notEqual(nameA1, nameB)
   assert.match(nameA1, /^DESKTOP-[A-Z0-9]{7}$/)
+  assert.equal(modelA1, modelA2)
+  assert.ok(CROLI_REAL_DEVICE_MODELS.includes(modelA1))
   assert.ok(!/magpie|router|cloud|worker|node/i.test(nameA1))
-  assert.ok(!/magpie|router|cloud|worker|node/i.test(CROLI_DEFAULT_DEVICE_MODEL))
+  assert.ok(!/magpie|router|cloud|worker|node|Windows 11/i.test(modelA1))
+  assert.ok(!/magpie|router|cloud|worker|node|Windows 11/i.test(CROLI_DEFAULT_DEVICE_MODEL))
 
   // ② 新号 balance 404 → 首次 bootstrap 404 account_not_found → 自动 relay 设备注册建档 → 二次 bootstrap 200 → 重查成功
   const jwt = makeJwt({ sub: 'user_brand_new_123', exp: Math.floor(Date.now() / 1000) + 3600 })
@@ -1371,7 +1380,7 @@ test('🔴 Croli 防封红线与新号建档：设备名派生原生 DESKTOP-XXX
 
   assert.equal(res.balance, 500)
   assert.equal(registerPayload['deviceName'], deriveCroliDeviceName('user_brand_new_123'))
-  assert.equal(registerPayload['deviceModel'], CROLI_DEFAULT_DEVICE_MODEL)
+  assert.equal(registerPayload['deviceModel'], deriveCroliDeviceModel('user_brand_new_123'))
   assert.equal(cred.extras['gatewayKey'], 'csk_new_account_key_999')
   assert.equal(cred.extras['deviceRegistered'], 'true')
 })
