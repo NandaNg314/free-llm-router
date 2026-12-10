@@ -2613,6 +2613,65 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     }
   }
 
+  // ── Croli 我的设备管理（查看已绑设备与一键移除，无需开启桌面端） ──
+  if (path === '/admin/providers/croli/devices' && request.method === 'GET') {
+    const uid = (url.searchParams.get('uid') ?? '').trim()
+    const realm = url.searchParams.get('realm') === 'global' ? 'global' : 'cn'
+    if (!uid) return jsonError(400, 'uid 必填', 'missing_uid')
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
+    if (credential === undefined) {
+      return jsonError(404, '账号不存在或缺少凭据', 'account_not_found')
+    }
+    try {
+      const { listCroliDevices } = await import('./providers/croli.js')
+      const { value } = await withRefreshRetry(env, pool, 'croli', credential, (c) =>
+        listCroliDevices(c, AbortSignal.timeout(20_000)),
+      )
+      return json(value)
+    } catch (error) {
+      const status = error instanceof ProviderError && error.httpStatus >= 400 ? error.httpStatus : 502
+      return jsonError(
+        status,
+        error instanceof Error ? error.message : String(error),
+        'croli_devices_list_failed',
+      )
+    }
+  }
+
+  if (path === '/admin/providers/croli/devices/remove' && request.method === 'POST') {
+    const body = (await request.json().catch(() => ({}))) as {
+      uid?: string
+      realm?: string
+      deviceId?: string
+    }
+    const uid = typeof body.uid === 'string' ? body.uid.trim() : ''
+    const realm = body.realm === 'global' ? 'global' : 'cn'
+    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : ''
+    if (!uid || !deviceId) {
+      return jsonError(400, '请提供账号 uid 与要移除的 deviceId', 'missing_params')
+    }
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
+    if (credential === undefined) {
+      return jsonError(404, '账号不存在或缺少凭据', 'account_not_found')
+    }
+    try {
+      const { removeCroliDevice } = await import('./providers/croli.js')
+      const { value } = await withRefreshRetry(env, pool, 'croli', credential, (c) =>
+        removeCroliDevice(c, deviceId, AbortSignal.timeout(20_000)),
+      )
+      return json(value)
+    } catch (error) {
+      const status = error instanceof ProviderError && error.httpStatus >= 400 ? error.httpStatus : 502
+      return jsonError(
+        status,
+        error instanceof Error ? error.message : String(error),
+        'croli_device_remove_failed',
+      )
+    }
+  }
+
   // ── loomy 短信登录第 2 步：提交验证码 ──
   //
   // ⚠️ 为什么单独一个端点而不是复用 `/login/poll`：

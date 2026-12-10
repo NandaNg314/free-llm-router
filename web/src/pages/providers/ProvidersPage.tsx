@@ -10,6 +10,7 @@ import {
   Layers,
   List,
   Loader2,
+  Monitor,
   MoreHorizontal,
   Pin,
   PinOff,
@@ -60,6 +61,7 @@ import {
   useToggleAccount,
 } from '@/lib/queries'
 import { toast } from 'sonner'
+import { api } from '@/lib/api'
 import { accountStatus, fmtRemaining, recoveryText, STATUS_META, type AccountStatus } from '@/lib/status'
 import type { Account, PinMode, Provider, Realm } from '@/lib/types'
 import { cn, fmtInt, fmtRelative } from '@/lib/utils'
@@ -733,6 +735,8 @@ export function AccountsTable({
   const [confirm, setConfirm] = useState<Account | null>(null)
   /** 正在编辑防封设置的账号（null = 弹窗关闭）。 */
   const [safetyFor, setSafetyFor] = useState<Account | null>(null)
+  /** 正在查看/解绑 Croli 设备的账号（null = 弹窗关闭）。 */
+  const [croliDevicesFor, setCroliDevicesFor] = useState<Account | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
 
@@ -1140,6 +1144,11 @@ export function AccountsTable({
                       <MenuItem onSelect={() => setSafetyFor(a)}>
                         <Shield /> 防封设置（本账号）
                       </MenuItem>
+                      {a.provider === 'croli' && (
+                        <MenuItem onSelect={() => setCroliDevicesFor(a)}>
+                          <Monitor /> 管理绑定设备
+                        </MenuItem>
+                      )}
                       <MenuItem onSelect={() => toggle.mutate(a)}>
                         <Power /> {a.disabled ? '启用（同时清除冷却）' : '停用'}
                       </MenuItem>
@@ -1254,6 +1263,7 @@ export function AccountsTable({
       </Dialog>
 
       <AccountSafetyDialog account={safetyFor} onClose={() => setSafetyFor(null)} />
+      <CroliDevicesDialog account={croliDevicesFor} onClose={() => setCroliDevicesFor(null)} />
     </>
   )
 }
@@ -1510,5 +1520,217 @@ function SafetyField({
         )}
       </div>
     </div>
+  )
+}
+
+interface CroliDeviceItem {
+  deviceId: string
+  deviceName: string
+  deviceModel: string
+  keyStorage: string
+  boundTime: string
+  lastSeenTime: string
+  isCurrent: boolean
+}
+
+interface CroliDeviceListResponse {
+  devices: CroliDeviceItem[]
+  currentDeviceId: string
+  limit: number
+}
+
+/** Croli 绑定设备管理弹窗：支持直接查看 3 台配额占用并移除失效旧设备，无需开启桌面端。 */
+function CroliDevicesDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState('')
+  const [data, setData] = useState<CroliDeviceListResponse | null>(null)
+  const [confirmId, setConfirmId] = useState<string | null>(null)
+  const [removingId, setRemovingId] = useState<string | null>(null)
+
+  const loadDevices = async (target: Account) => {
+    setLoading(true)
+    setError('')
+    setConfirmId(null)
+    try {
+      const qs = new URLSearchParams({ uid: target.uid, realm: target.realm })
+      const res = await api<CroliDeviceListResponse>(`/admin/providers/croli/devices?${qs.toString()}`)
+      setData(res)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+      setData(null)
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!account) {
+      setData(null)
+      setError('')
+      setConfirmId(null)
+      setRemovingId(null)
+      return
+    }
+    void loadDevices(account)
+  }, [account?.uid, account?.realm])
+
+  const handleRemove = async (deviceId: string) => {
+    if (!account) return
+    setRemovingId(deviceId)
+    try {
+      const res = await api<{ removed: boolean; clearedLocal: boolean }>('/admin/providers/croli/devices/remove', {
+        method: 'POST',
+        json: { uid: account.uid, realm: account.realm, deviceId },
+      })
+      toast.success(
+        res.clearedLocal
+          ? '已解绑设备并清理本地缓存，下次对话将自动安全重绑'
+          : '已解绑该设备，释放 1 个设备名额',
+      )
+      setConfirmId(null)
+      await loadDevices(account)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '移除设备失败')
+    } finally {
+      setRemovingId(null)
+    }
+  }
+
+  const count = data?.devices.length ?? 0
+  const limit = data?.limit ?? 3
+  const atLimit = data !== null && count >= limit
+
+  return (
+    <Dialog
+      open={account !== null}
+      onOpenChange={(o) => !o && onClose()}
+      title="Croli 绑定设备管理"
+      description="每个 Croli 账号最多同时绑定 3 台设备；解绑不再使用的旧设备即可释放配额。"
+      footer={
+        <>
+          <Button
+            variant="outline"
+            disabled={loading || !account}
+            onClick={() => account && void loadDevices(account)}
+          >
+            <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} strokeWidth={1.75} />
+            刷新列表
+          </Button>
+          <Button onClick={onClose}>关闭</Button>
+        </>
+      }
+    >
+      {account && (
+        <div className="space-y-3">
+          <div className="bg-muted/60 flex items-center justify-between gap-3 rounded-lg px-4 py-2.5">
+            <div className="min-w-0">
+              <div className="truncate font-medium">{account.nickname || '未命名'}</div>
+              <div className="text-muted-foreground truncate font-mono text-[11.5px]" title={account.uid}>
+                {account.uid}
+              </div>
+            </div>
+            {data && (
+              <Badge
+                tone={atLimit ? 'warning' : 'success'}
+                className="shrink-0 font-sans tabular-nums"
+              >
+                {count} / {limit} 台{atLimit ? ' · 已达上限' : ''}
+              </Badge>
+            )}
+          </div>
+
+          {loading && !data && <Skeleton className="h-28 w-full" />}
+
+          {error && (
+            <div className="text-danger bg-danger/5 border-danger/20 rounded-lg border px-3 py-2.5 text-xs break-words">
+              {error}
+            </div>
+          )}
+
+          {data && data.devices.length === 0 && (
+            <div className="text-muted-foreground rounded-lg border border-dashed border-black/10 px-4 py-6 text-center text-xs dark:border-white/10">
+              当前账号下暂无已绑定设备，首次发起对话时将自动绑定并持久化。
+            </div>
+          )}
+
+          {data && data.devices.length > 0 && (
+            <div className="divide-y divide-black/[0.06] overflow-hidden rounded-xl border border-black/[0.06] bg-white dark:divide-white/[0.07] dark:border-white/[0.07] dark:bg-[#121215]">
+              {data.devices.map((d) => {
+                const isConfirming = confirmId === d.deviceId
+                const isBusy = removingId === d.deviceId
+                const shortId = d.deviceId.length > 16 ? `${d.deviceId.slice(0, 8)}…${d.deviceId.slice(-6)}` : d.deviceId
+                const title = d.deviceName || d.deviceModel || '未命名设备'
+                const boundMs = d.boundTime ? Date.parse(d.boundTime) : NaN
+                const seenMs = d.lastSeenTime ? Date.parse(d.lastSeenTime) : NaN
+                return (
+                  <div key={d.deviceId} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <Monitor className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                        <span className="truncate text-sm font-medium">{title}</span>
+                        {d.isCurrent && (
+                          <span className="inline-flex shrink-0 items-center rounded-md bg-[#0071E3]/10 px-1.5 py-0.5 text-[11px] font-medium text-[#0071E3] dark:bg-[#0A84FF]/15 dark:text-[#64B5FF]">
+                            当前路由器
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-6 text-[11.5px]">
+                        {d.deviceName && d.deviceModel && <span className="truncate">{d.deviceModel}</span>}
+                        <span className="truncate font-mono" title={d.deviceId}>
+                          ID {shortId}
+                        </span>
+                        {Number.isFinite(seenMs) && seenMs > 0 && (
+                          <span>最近使用 {fmtRelative(seenMs)}</span>
+                        )}
+                        {!Number.isFinite(seenMs) && Number.isFinite(boundMs) && boundMs > 0 && (
+                          <span>绑定于 {fmtRelative(boundMs)}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {isConfirming ? (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={isBusy}
+                            onClick={() => setConfirmId(null)}
+                          >
+                            取消
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            className="h-7 px-2.5 text-xs"
+                            disabled={isBusy}
+                            onClick={() => void handleRemove(d.deviceId)}
+                          >
+                            {isBusy ? <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} /> : null}
+                            确认移除
+                          </Button>
+                        </>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 px-2.5 text-xs"
+                          disabled={removingId !== null}
+                          onClick={() => setConfirmId(d.deviceId)}
+                        >
+                          <Trash2 className="size-3.5" strokeWidth={1.75} />
+                          移除
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+    </Dialog>
   )
 }

@@ -49,6 +49,8 @@ export const CROLI_DS_BASE = 'https://ds.croli.net'
 
 export const CROLI_DEVICE_CHALLENGE_URL = 'https://api.croli.net/relay/api/device/challenge'
 export const CROLI_DEVICE_REGISTER_URL = 'https://api.croli.net/relay/api/device/register'
+export const CROLI_DEVICE_LIST_URL = 'https://api.croli.net/relay/api/device/list'
+export const CROLI_DEVICE_REMOVE_URL = 'https://api.croli.net/relay/api/device/remove'
 export const CROLI_RELAY_SEARCH_URL = 'https://api.croli.net/relay/api/relay/search'
 
 export const CROLI_MODELS_URL = 'https://ds.croli.net/v1/models'
@@ -1461,6 +1463,217 @@ export async function ensureCroliDeviceAndKey(
   }
 }
 
+// ─────────────────────────── 我的设备管理（列表与解绑） ───────────────────────────
+
+export interface CroliDeviceItem {
+  deviceId: string
+  deviceName: string
+  deviceModel: string
+  keyStorage: string
+  boundTime: string
+  lastSeenTime: string
+  isCurrent: boolean
+}
+
+export interface CroliDeviceListResult {
+  devices: CroliDeviceItem[]
+  currentDeviceId: string
+  limit: number
+}
+
+function normalizeDeviceItem(raw: unknown, currentDeviceId: string): CroliDeviceItem | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  const deviceId = cleanSecret(r['deviceId'] ?? r['device_id'] ?? r['id'])
+  if (!deviceId) return null
+  const pickStr = (...keys: string[]): string => {
+    for (const k of keys) {
+      const v = r[k]
+      if (typeof v === 'string' && v.trim()) return v.trim()
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        const ms = v > 1e12 ? v : v * 1000
+        return new Date(ms).toISOString()
+      }
+    }
+    return ''
+  }
+  return {
+    deviceId,
+    deviceName: pickStr('deviceName', 'device_name', 'name'),
+    deviceModel: pickStr('deviceModel', 'device_model', 'model'),
+    keyStorage: pickStr('keyStorage', 'key_storage'),
+    boundTime: pickStr('boundTime', 'bound_time', 'createdAt', 'created_at'),
+    lastSeenTime: pickStr('lastSeenTime', 'last_seen_time', 'lastSeenAt', 'last_seen_at', 'updatedAt'),
+    isCurrent: currentDeviceId !== '' && deviceId === currentDeviceId,
+  }
+}
+
+/**
+ * 查询当前 Croli 账号名下已绑定的全部设备（`GET https://api.croli.net/relay/api/device/list`）。
+ * 用于在控制面板直接查看 3 台设备配额占用并移除失效旧设备，无需开启桌面端。
+ */
+export async function listCroliDevices(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<CroliDeviceListResult> {
+  const clerkJwt = getClerkJwt(credential)
+  if (!clerkJwt) {
+    throw new CroliProviderError({
+      message: '查看 Croli 绑定设备需要 Clerk 登录 JWT（纯 csk_ 模式无法调用设备管理接口）',
+      httpStatus: 400,
+      retryable: false,
+      code: 'croli_no_jwt_for_devices',
+      category: 'bad_request',
+      shouldClearSession: false,
+    })
+  }
+
+  const res = await croliSafeFetch(
+    CROLI_DEVICE_LIST_URL,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${clerkJwt}`,
+        Accept: 'application/json',
+        'User-Agent': CROLI_USER_AGENT,
+      },
+      signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
+    },
+    fetchImpl,
+  )
+
+  const text = await res.text().catch(() => '')
+  if (!res.ok) {
+    throw classifyCroliHttpError(res.status, text, res.headers)
+  }
+
+  let parsed: unknown = null
+  try {
+    parsed = text ? JSON.parse(text) : null
+  } catch {
+    parsed = null
+  }
+
+  let rawList: unknown[] = []
+  if (Array.isArray(parsed)) {
+    rawList = parsed
+  } else if (parsed !== null && typeof parsed === 'object') {
+    const rec = parsed as Record<string, unknown>
+    const data = rec['data']
+    if (Array.isArray(rec['devices'])) {
+      rawList = rec['devices']
+    } else if (Array.isArray(data)) {
+      rawList = data
+    } else if (data !== null && typeof data === 'object' && Array.isArray((data as Record<string, unknown>)['devices'])) {
+      rawList = (data as Record<string, unknown>)['devices'] as unknown[]
+    }
+  }
+
+  const currentDeviceId = cleanSecret(credential.extras['deviceId'])
+  const devices: CroliDeviceItem[] = []
+  for (const item of rawList) {
+    const norm = normalizeDeviceItem(item, currentDeviceId)
+    if (norm) devices.push(norm)
+  }
+
+  return {
+    devices,
+    currentDeviceId,
+    limit: 3,
+  }
+}
+
+/**
+ * 移除 Croli 账号名下的指定设备（`POST https://api.croli.net/relay/api/device/remove`）。
+ * 若移除的恰好是本路由器当前持有的设备，同步清除本地旧设备记录以便下次对话重新绑定。
+ */
+export async function removeCroliDevice(
+  credential: ProviderCredential,
+  deviceId: string,
+  signal: AbortSignal,
+  fetchImpl: typeof fetch = globalThis.fetch,
+): Promise<{ removed: boolean; clearedLocal: boolean }> {
+  const cleanId = cleanSecret(deviceId)
+  if (!cleanId) {
+    throw new CroliProviderError({
+      message: '请提供要移除的设备 ID（deviceId）',
+      httpStatus: 400,
+      retryable: false,
+      code: 'croli_invalid_device_id',
+      category: 'bad_request',
+      shouldClearSession: false,
+    })
+  }
+
+  const clerkJwt = getClerkJwt(credential)
+  if (!clerkJwt) {
+    throw new CroliProviderError({
+      message: '移除 Croli 绑定设备需要 Clerk 登录 JWT',
+      httpStatus: 400,
+      retryable: false,
+      code: 'croli_no_jwt_for_devices',
+      category: 'bad_request',
+      shouldClearSession: false,
+    })
+  }
+
+  const res = await croliSafeFetch(
+    CROLI_DEVICE_REMOVE_URL,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${clerkJwt}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': CROLI_USER_AGENT,
+      },
+      body: JSON.stringify({ deviceId: cleanId }),
+      signal: buildTimedSignal(signal, CROLI_API_TIMEOUT_MS),
+    },
+    fetchImpl,
+  )
+
+  const text = await res.text().catch(() => '')
+  let parsed: Record<string, unknown> | null = null
+  try {
+    const j = text ? JSON.parse(text) : null
+    if (j !== null && typeof j === 'object' && !Array.isArray(j)) parsed = j as Record<string, unknown>
+  } catch {
+    parsed = null
+  }
+
+  if (!res.ok || parsed?.['success'] === false) {
+    const errCode = cleanSecret(parsed?.['error'] ?? parsed?.['code'])
+    if (res.status === 404 || errCode === 'device_not_found') {
+      throw new CroliProviderError({
+        message: '该设备已不在账号绑定列表中，请刷新设备列表',
+        httpStatus: 404,
+        retryable: false,
+        code: 'device_not_found',
+        category: 'bad_request',
+        shouldClearSession: false,
+      })
+    }
+    throw classifyCroliHttpError(res.status || 400, text, res.headers)
+  }
+
+  let clearedLocal = false
+  if (cleanSecret(credential.extras['deviceId']) === cleanId) {
+    delete credential.extras['deviceId']
+    delete credential.extras['devicePublicKey']
+    delete credential.extras['devicePrivateJwk']
+    delete credential.extras['machineHash']
+    delete credential.extras['deviceRegistered']
+    delete credential.extras['gatewayKey']
+    const cacheKey = `${credential.uid}:${fnv1a64Hex(credential.accessToken).slice(0, 12)}`
+    resolvedDeviceCache.delete(cacheKey)
+    clearedLocal = true
+  }
+
+  return { removed: true, clearedLocal }
+}
+
 // ─────────────────────────── Clerk 一次性 Refresh Token 续期 ───────────────────────────
 
 const refreshInFlight = new Map<string, Promise<ProviderCredential>>()
@@ -2010,6 +2223,7 @@ export interface CroliBalanceDetail {
     dailyLimitCredits: number
     usedCredits: number
     remainingCredits: number
+    remainingResets: number
     nextResetAt: string
     endsAt: string
   } | null
@@ -2151,11 +2365,13 @@ export async function fetchCroliBalanceDetail(
       const remaining = Number(t['remainingCredits'] ?? t['remaining_credits'] ?? 0)
       const dailyLimit = Number(t['dailyLimitCredits'] ?? t['daily_limit_credits'] ?? 0)
       const used = Number(t['usedCredits'] ?? t['used_credits'] ?? 0)
+      const remainingResets = Number(t['remainingResets'] ?? t['remaining_resets'] ?? 0)
       trial = {
         active: true,
         dailyLimitCredits: Number.isFinite(dailyLimit) ? dailyLimit : 0,
         usedCredits: Number.isFinite(used) ? used : 0,
         remainingCredits: Number.isFinite(remaining) ? remaining : 0,
+        remainingResets: Number.isFinite(remainingResets) && remainingResets > 0 ? Math.floor(remainingResets) : 0,
         nextResetAt: typeof t['nextResetAt'] === 'string' ? t['nextResetAt'] : '',
         endsAt: typeof t['endsAt'] === 'string' ? t['endsAt'] : '',
       }
@@ -2179,8 +2395,9 @@ export async function balance(
     { name: '积分余额', amount: detail.balance, expiry: 0 },
   ]
   if (detail.trial) {
+    const resetSuffix = detail.trial.remainingResets > 0 ? ` · 还可重置 ${detail.trial.remainingResets} 次` : ''
     packages.push({
-      name: `今日免费试用额度（已用 ${detail.trial.usedCredits}/${detail.trial.dailyLimitCredits}）`,
+      name: `今日免费试用额度（已用 ${detail.trial.usedCredits}/${detail.trial.dailyLimitCredits}${resetSuffix}）`,
       amount: trialRemaining,
       expiry: validExpiry,
     })
@@ -2457,28 +2674,76 @@ function findOpsTask(
 }
 
 function isOpsTaskDone(task: Record<string, unknown>): boolean {
-  if (DONE_TASK_STATUSES.has(normStatus(task['status']))) return true
   const milestones = Array.isArray(task['milestones']) ? task['milestones'] : []
-  return milestones.some(
+  // 若多里程碑任务中仍有待领取（claimable）项，不能因前面某个里程碑已领而误判整个任务完成
+  if (
+    milestones.some(
+      (m) => m !== null && typeof m === 'object' && normStatus((m as Record<string, unknown>)['status']) === 'claimable',
+    )
+  ) {
+    return false
+  }
+  if (DONE_TASK_STATUSES.has(normStatus(task['status']))) return true
+  if (milestones.length === 0) return false
+  return milestones.every(
     (m) => m !== null && typeof m === 'object' && DONE_TASK_STATUSES.has(normStatus((m as Record<string, unknown>)['status'])),
   )
 }
 
-function getClaimableMilestone(task: Record<string, unknown>): { milestoneIndex: number; periodKey: string } | null {
+function getClaimableMilestones(task: Record<string, unknown>): Array<{ milestoneIndex: number; periodKey: string }> {
   const periodKey = typeof task['periodKey'] === 'string' ? task['periodKey'].trim() : ''
   const milestones = Array.isArray(task['milestones']) ? task['milestones'] : []
+  const list: Array<{ milestoneIndex: number; periodKey: string }> = []
   for (const m of milestones) {
     if (m === null || typeof m !== 'object') continue
     const rec = m as Record<string, unknown>
     if (normStatus(rec['status']) === 'claimable') {
       const idx = Number(rec['index'])
-      return { milestoneIndex: Number.isFinite(idx) ? idx : 0, periodKey }
+      list.push({ milestoneIndex: Number.isFinite(idx) ? idx : list.length, periodKey })
     }
   }
-  if (normStatus(task['status']) === 'claimable') {
-    return { milestoneIndex: 0, periodKey }
+  if (list.length === 0 && normStatus(task['status']) === 'claimable') {
+    list.push({ milestoneIndex: 0, periodKey })
   }
-  return null
+  return list
+}
+
+function getClaimableMilestone(task: Record<string, unknown>): { milestoneIndex: number; periodKey: string } | null {
+  return getClaimableMilestones(task)[0] ?? null
+}
+
+function readOpsTaskTitle(task: Record<string, unknown>): string {
+  const i18n = task['nameI18n']
+  if (i18n !== null && typeof i18n === 'object' && !Array.isArray(i18n)) {
+    const rec = i18n as Record<string, unknown>
+    for (const k of ['zh-CN', 'zh', 'en']) {
+      const v = rec[k]
+      if (typeof v === 'string' && v.trim()) return v.trim()
+    }
+  }
+  if (typeof task['name'] === 'string' && task['name'].trim()) return task['name'].trim()
+  if (typeof task['key'] === 'string' && task['key'].trim()) return task['key'].trim()
+  return '奖励任务'
+}
+
+function listAllOpsTasks(
+  home: Record<string, unknown>,
+): Array<{ task: Record<string, unknown>; program: Record<string, unknown> }> {
+  const data = unwrapOpsData(home)
+  if (data['enabled'] === false) return []
+  const programs = Array.isArray(data['programs']) ? data['programs'] : []
+  const out: Array<{ task: Record<string, unknown>; program: Record<string, unknown> }> = []
+  for (const prog of programs) {
+    if (prog === null || typeof prog !== 'object') continue
+    const p = prog as Record<string, unknown>
+    const tasks = Array.isArray(p['tasks']) ? p['tasks'] : []
+    for (const task of tasks) {
+      if (task !== null && typeof task === 'object') {
+        out.push({ task: task as Record<string, unknown>, program: p })
+      }
+    }
+  }
+  return out
 }
 
 function readAwardedCredits(payload: Record<string, unknown>): number {
@@ -2559,6 +2824,7 @@ export async function checkin(
   }
 
   const home = await fetchHome()
+  let latestHome = home
   let gained = 0
   let checkinAlreadyDone = false
   let firstChatAlreadyDone = false
@@ -2651,6 +2917,7 @@ export async function checkin(
 
         // 重新拉取 /ops/home 检查是否变为 claimable 或已完成
         const updatedHome = await fetchHome()
+        latestHome = updatedHome
         const updatedFound = findOpsTask(updatedHome, CROLI_FIRST_CHAT_TASK_KEY)
         if (updatedFound) {
           currentTask = updatedFound.task
@@ -2680,6 +2947,45 @@ export async function checkin(
         notes.push('每日首聊奖励已到账')
       } else {
         notes.push('已上报首次对话事件，等待服务端确认')
+      }
+    }
+  }
+
+  // ── 阶段 3：扫描 ops/home 中所有其它可领（claimable）任务与连续签到/一次性里程碑（零风控） ──
+  // 仅领取服务端明确标记为 claimable 的真实已达标奖励，绝不伪造安装或未发生事件，避免营销风控。
+  for (const { task, program } of listAllOpsTasks(latestHome)) {
+    const key = String(task['key'] ?? '').trim()
+    if (key === CROLI_CHECKIN_TASK_KEY || key === CROLI_FIRST_CHAT_TASK_KEY) continue
+    const progStatus = normStatus(program['status'])
+    const taskStatus = normStatus(task['status'])
+    if (INACTIVE_TASK_STATUSES.has(progStatus) || INACTIVE_TASK_STATUSES.has(taskStatus)) continue
+    if (INELIGIBLE_TASK_STATUSES.has(taskStatus)) continue
+
+    const claimables = getClaimableMilestones(task)
+    if (claimables.length === 0) continue
+
+    const taskId = String(task['id'] ?? '').trim()
+    if (!taskId) continue
+    const title = readOpsTaskTitle(task)
+
+    for (const item of claimables) {
+      try {
+        const claimBody: Record<string, unknown> = { milestoneIndex: item.milestoneIndex }
+        if (item.periodKey) claimBody['periodKey'] = item.periodKey
+        const claimRes = await croliOpsJson(
+          `${CROLI_OPS_TASKS_URL}/${encodeURIComponent(taskId)}/claim`,
+          clerkJwt,
+          'POST',
+          claimBody,
+          signal,
+          fetchImpl,
+        )
+        const claimPayload = unwrapOpsData(claimRes.data)
+        const awarded = readAwardedCredits(claimPayload)
+        gained += awarded
+        notes.push(awarded > 0 ? `任务「${title}」+${awarded} 积分` : `任务「${title}」已领取`)
+      } catch {
+        // 单个附加任务领取失败不阻断整体签到与其余任务结算
       }
     }
   }

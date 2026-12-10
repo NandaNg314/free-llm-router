@@ -1553,3 +1553,166 @@ test('🔴 Croli 防烧爆 3 台设备上限：并发 single-flight 只注册 1 
   assert.equal(recovered.gatewayKey, 'csk_recovered_key_888')
   assert.equal(credHalf.extras['gatewayKey'], 'csk_recovered_key_888')
 })
+
+test('Croli v2.0.5: trial 剩余重置次数展示、ops/home 附加可领任务自动领取、设备列表与解绑同步清本地缓存', async () => {
+  resetCroliRuntimeCaches()
+  const { listCroliDevices, removeCroliDevice } = await import('../src/providers/croli.ts')
+  const jwt = makeJwt({ sub: 'user_v205_01', exp: Math.floor(Date.now() / 1000) + 7200 })
+  const cred = parseCroliCredential({
+    access_token: jwt,
+    refresh_token: 'rt_v205',
+    gatewayKey: 'csk_v205_key_12345',
+    deviceId: 'dev_current_router_001',
+    deviceRegistered: true,
+  })
+
+  // ① balance(): 解析 trial.remainingResets 并在套餐名展示「还可重置 6 次」
+  const bal = await withMockFetch(
+    async () =>
+      new Response(
+        JSON.stringify({
+          balance: 3700,
+          trial: {
+            active: true,
+            dailyLimitCredits: 1000,
+            usedCredits: 4,
+            remainingCredits: 996,
+            remainingResets: 6,
+            nextResetAt: '2026-12-11T00:00:00Z',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    () => croliProvider.balance!(cred, new AbortController().signal),
+  )
+  assert.equal(bal.total, 4696)
+  assert.ok(bal.packages[1]?.name.includes('还可重置 6 次'), `应展示剩余重置次数，实际：${bal.packages[1]?.name}`)
+
+  // ② checkin(): 除 daily-checkin / daily-first-chat 外，自动领取 ops/home 中其它 claimable 一次性任务与多里程碑奖励，不伪造未达标任务
+  const claimedCalls: Array<{ path: string; body: Record<string, unknown> }> = []
+  let eventCalls = 0
+  const ck = await withMockFetch(
+    async (url, init) => {
+      const u = new URL(url)
+      if (u.pathname === '/credits/v1/ops/home') {
+        return new Response(
+          JSON.stringify({
+            data: {
+              enabled: true,
+              programs: [
+                {
+                  status: 'active',
+                  tasks: [
+                    { id: 1, key: 'daily-checkin', status: 'claimed' },
+                    { id: 2, key: 'daily-first-chat', status: 'claimed' },
+                    {
+                      id: 10,
+                      key: 'streak-bonus',
+                      nameI18n: { 'zh-CN': '连续签到里程碑' },
+                      periodKey: '2026-W50',
+                      status: 'in_progress',
+                      milestones: [
+                        { index: 0, credits: 100, status: 'claimed' },
+                        { index: 1, credits: 300, status: 'claimable' },
+                      ],
+                    },
+                    {
+                      id: 11,
+                      key: 'first-project',
+                      name: '创建首个项目',
+                      status: 'available',
+                      milestones: [{ index: 0, credits: 100, status: 'pending' }],
+                    },
+                  ],
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (u.pathname === '/credits/v1/ops/events') {
+        eventCalls += 1
+        return new Response('{}', { status: 200 })
+      }
+      if (u.pathname.startsWith('/credits/v1/ops/tasks/') && u.pathname.endsWith('/claim')) {
+        claimedCalls.push({
+          path: u.pathname,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        })
+        return new Response(JSON.stringify({ data: { creditsAwarded: 300 } }), { status: 200 })
+      }
+      return new Response('unexpected', { status: 500 })
+    },
+    () => croliProvider.checkin!(cred, new AbortController().signal),
+  )
+  assert.equal(eventCalls, 0, '不应对未达标的一次性任务伪造 ops/events 上报')
+  assert.equal(claimedCalls.length, 1)
+  assert.equal(claimedCalls[0]?.path, '/credits/v1/ops/tasks/10/claim')
+  assert.deepEqual(claimedCalls[0]?.body, { milestoneIndex: 1, periodKey: '2026-W50' })
+  assert.equal(ck.gained, 300)
+  assert.equal(ck.alreadyDone, false)
+  assert.ok(ck.detail.includes('连续签到里程碑'))
+
+  // ③ listCroliDevices + removeCroliDevice：准确标出 isCurrent，移除当前设备自动清理本地旧凭据字段
+  const devList = await listCroliDevices(
+    cred,
+    new AbortController().signal,
+    (async (url: RequestInfo | URL) => {
+      assert.equal(String(url), 'https://api.croli.net/relay/api/device/list')
+      return new Response(
+        JSON.stringify({
+          devices: [
+            {
+              deviceId: 'dev_current_router_001',
+              deviceName: 'DESKTOP-ABCDEF1',
+              deviceModel: 'Windows 11 (x64)',
+              keyStorage: 'keychain',
+              boundTime: '2026-12-10T01:00:00Z',
+              lastSeenTime: '2026-12-10T09:00:00Z',
+            },
+            {
+              deviceId: 'dev_old_laptop_002',
+              deviceName: 'DESKTOP-OLD9999',
+              deviceModel: 'Windows 10 (x64)',
+              keyStorage: 'keychain',
+              boundTime: '2026-12-08T01:00:00Z',
+              lastSeenTime: '2026-12-08T02:00:00Z',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch,
+  )
+  assert.equal(devList.limit, 3)
+  assert.equal(devList.devices.length, 2)
+  assert.equal(devList.devices[0]?.isCurrent, true)
+  assert.equal(devList.devices[1]?.isCurrent, false)
+
+  const rmOther = await removeCroliDevice(
+    cred,
+    'dev_old_laptop_002',
+    new AbortController().signal,
+    (async (url: RequestInfo | URL, init?: RequestInit) => {
+      assert.equal(String(url), 'https://api.croli.net/relay/api/device/remove')
+      assert.deepEqual(JSON.parse(String(init?.body ?? '{}')), { deviceId: 'dev_old_laptop_002' })
+      return new Response(JSON.stringify({ success: true }), { status: 200 })
+    }) as typeof fetch,
+  )
+  assert.equal(rmOther.removed, true)
+  assert.equal(rmOther.clearedLocal, false)
+  assert.equal(cred.extras['deviceId'], 'dev_current_router_001')
+
+  const rmSelf = await removeCroliDevice(
+    cred,
+    'dev_current_router_001',
+    new AbortController().signal,
+    (async () => new Response(JSON.stringify({ success: true }), { status: 200 })) as typeof fetch,
+  )
+  assert.equal(rmSelf.removed, true)
+  assert.equal(rmSelf.clearedLocal, true)
+  assert.equal(cred.extras['deviceId'], undefined)
+  assert.equal(cred.extras['deviceRegistered'], undefined)
+  assert.equal(cred.extras['gatewayKey'], undefined)
+})
