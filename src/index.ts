@@ -3925,13 +3925,39 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({ ok: true, realm })
   }
 
-  // ── 请求日志 ──
+  // ── 请求日志（SQLite 原生索引表，支持多维筛选与分页） ──
   if (path === '/admin/logs' && request.method === 'GET') {
     const realm = url.searchParams.get('realm') ?? 'cn'
     const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10)
+    const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10)
+    const model = url.searchParams.get('model')?.trim() || undefined
+    const uid = url.searchParams.get('uid')?.trim() || undefined
+    const type = url.searchParams.get('type')?.trim() || undefined
+    const q = url.searchParams.get('q')?.trim() || undefined
+    const rawStatus = url.searchParams.get('status')?.trim()
+    let status: 'ok' | 'error' | number | undefined
+    if (rawStatus === 'ok' || rawStatus === 'error') status = rawStatus
+    else if (rawStatus) {
+      const n = Number.parseInt(rawStatus, 10)
+      if (Number.isFinite(n)) status = n
+    }
+    const sinceRaw = url.searchParams.get('since')
+    const untilRaw = url.searchParams.get('until')
+    const since = sinceRaw ? Number(sinceRaw) : undefined
+    const until = untilRaw ? Number(untilRaw) : undefined
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const logs = await pool.readLogs(Number.isFinite(limit) ? limit : 100)
-    return json({ realm, logs })
+    const res = await pool.queryLogs({
+      limit: Number.isFinite(limit) ? limit : 100,
+      offset: Number.isFinite(offset) && offset > 0 ? offset : 0,
+      ...(model !== undefined ? { model } : {}),
+      ...(uid !== undefined ? { uid } : {}),
+      ...(type !== undefined ? { type } : {}),
+      ...(status !== undefined ? { status } : {}),
+      ...(q !== undefined ? { q } : {}),
+      ...(since !== undefined && Number.isFinite(since) ? { since } : {}),
+      ...(until !== undefined && Number.isFinite(until) ? { until } : {}),
+    })
+    return json({ realm, logs: res.items, total: res.total })
   }
   if (path === '/admin/logs/clear' && request.method === 'POST') {
     const body = await request.json().catch(() => ({})) as { realm?: string }
@@ -3939,6 +3965,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     await pool.clearLogs()
     return json({ ok: true, realm })
+  }
+
+  // ── SQLite 积分真实扣分账本与每 100M Token 实测烧分换算 ──
+  if (path === '/admin/credits/analytics' && request.method === 'GET') {
+    const realm = url.searchParams.get('realm') ?? 'cn'
+    const days = Math.max(1, Math.min(30, Number.parseInt(url.searchParams.get('days') ?? '1', 10) || 1))
+    const untilMs = Date.now()
+    const sinceMs = untilMs - days * 24 * 60 * 60 * 1000
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const [deltas, modelRates] = await Promise.all([
+      pool.getCreditDeltas(sinceMs, untilMs),
+      pool.getModelCreditRates(sinceMs, untilMs),
+    ])
+    return json({ ok: true, realm, days, since: sinceMs, until: untilMs, deltas, modelRates })
   }
 
   // ── 积分包（逐账号余额明细，实时查上游） ──
@@ -4761,6 +4801,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           : {}),
         ...(a.nonRenewable === true ? { nonRenewable: true } : {}),
         ...(a.refreshRevoked === true ? { refreshRevoked: true } : {}),
+        ...(typeof a.lastAuthError === 'string' && a.lastAuthError !== ''
+          ? { lastAuthError: a.lastAuthError }
+          : {}),
+        ...(typeof a.lastAuthErrorAt === 'number' && a.lastAuthErrorAt > 0
+          ? { lastAuthErrorAt: a.lastAuthErrorAt }
+          : {}),
         ...(typeof expiry[a.uid] === 'number' && expiry[a.uid]! > 0
           ? { accessTokenLeftSeconds: Math.max(0, Math.floor((expiry[a.uid]! - Date.now()) / 1000)) }
           : {}),

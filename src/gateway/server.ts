@@ -72,7 +72,7 @@ import {
   type RescueStage,
 } from './rescue.js'
 import { DEFAULT_PROVIDER, findProvider, providerIds } from '../providers/index.js'
-import { bindBuddy } from '../providers/buddy.js'
+import { bindBuddy, getConfirmedCatalogFreeModels } from '../providers/buddy.js'
 // ⚠️ 裸名别名（官方拼写 → 聚合规范名）—— 与 canonical-models 共用同一张表，
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
 import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
@@ -445,6 +445,50 @@ const CHANNEL_BLOCK_RE = new RegExp(
  *
  * 这类拦截判的是**请求内容/指纹**，同一账号在官方客户端里照常可用。
  */
+/** 无业务码 HTTP 500 延迟后台 OAuth 刷新的 5 分钟按 uid 去重表（PR #94）。 */
+const delayed500RefreshDedup = new Map<string, number>()
+const DELAYED_500_REFRESH_DEDUP_MS = 5 * 60 * 1000
+const DELAYED_500_REFRESH_WAIT_MS = 60 * 1000
+
+function scheduleDelayed500Refresh(params: {
+  uid: string
+  realm: string
+  providerId: string
+  pool: DurableObjectStub<AccountPoolDO>
+  env: Env
+  credential: { refreshToken?: string; extras?: Record<string, unknown> }
+}): void {
+  const { uid, providerId, pool, env, credential } = params
+  if (
+    credential.extras?.['authMode'] === 'api_key' ||
+    typeof credential.refreshToken !== 'string' ||
+    credential.refreshToken.trim() === ''
+  ) {
+    return
+  }
+  const now = Date.now()
+  const prev = delayed500RefreshDedup.get(uid) ?? 0
+  if (now - prev < DELAYED_500_REFRESH_DEDUP_MS) return
+  delayed500RefreshDedup.set(uid, now)
+
+  const timer = setTimeout(() => {
+    void (async () => {
+      try {
+        const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
+        if (provider?.refresh === undefined) return
+        const latest = (await pool.getCredential(uid)) as ProviderCredential | undefined
+        if (latest === undefined || typeof latest.refreshToken !== 'string' || latest.refreshToken.trim() === '') return
+        const fresh = await provider.refresh(latest, AbortSignal.timeout(30_000))
+        await pool.putCredential(uid, fresh, Date.now())
+        console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
+      } catch {
+        // 后台兜底刷新失败不抛出、不罚号
+      }
+    })()
+  }, DELAYED_500_REFRESH_WAIT_MS)
+  ;(timer as { unref?: () => void }).unref?.()
+}
+
 export const CHANNEL_BLOCKED_HINT =
   '（上游渠道校验拦截：与账号无关，多由客户端系统提示里的固定身份句或特征串触发；' +
   '网关已内置常见客户端的清洗，若仍复现请提供触发的系统提示首句）'
@@ -1663,7 +1707,12 @@ export async function handleChatCompletions(
     // 会话粘性：只首轮用（换号后还粘回去会死循环）
     const buddyPreferred =
       tried.length === 0 && sessionKey !== '' ? await pool.getSession(sessionKey, now) : ''
-    const isBuddyFreeModel = isConfirmedZeroCostModel(DEFAULT_PROVIDER, model)
+    const isBuddyFreeModel = isConfirmedZeroCostModel(
+      DEFAULT_PROVIDER,
+      model,
+      undefined,
+      getConfirmedCatalogFreeModels(DEFAULT_PROVIDER),
+    )
     let candidate: Awaited<ReturnType<typeof pickCandidate>>
     try {
       candidate = await pickCandidate(
@@ -1709,7 +1758,12 @@ export async function handleChatCompletions(
       if (failoverDepth === 0 && model !== '') {
         try {
           const intlPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
-          const intlFree = isConfirmedZeroCostModel('workbuddy', model)
+          const intlFree = isConfirmedZeroCostModel(
+            'workbuddy',
+            model,
+            undefined,
+            getConfirmedCatalogFreeModels('workbuddy'),
+          )
           const hasIntlUsable = (await intlPool.listAccounts('global', now)).some(
             (a) =>
               (a.provider ?? DEFAULT_PROVIDER) === 'workbuddy' &&
@@ -1917,7 +1971,18 @@ export async function handleChatCompletions(
     // ③ 上游错误：分类 → 记账 → 决定是否换号
     if (!upstream.ok) {
       const text = await upstream.text().catch(() => '')
-      const { kind, msg } = classify(upstream.status, text)
+      const { kind, msg, code: classifiedCode } = classify(upstream.status, text)
+      // 无业务码 HTTP 500：触发去重 60s 后台 OAuth 刷新（PR #94）
+      if (upstream.status === 500 && classifiedCode === undefined) {
+        scheduleDelayed500Refresh({
+          uid: candidate.uid,
+          realm,
+          providerId: DEFAULT_PROVIDER,
+          pool,
+          env,
+          credential: candidate.credential,
+        })
+      }
       /**
        * 上游原文诊断开关（`QODER_DEBUG_UPSTREAM=1`）。
        *
@@ -3011,7 +3076,12 @@ export async function handleProviderChat(input: {
     // `preferred` 只是「排到最前」，不可用时自然回落 —— 不会因为它挂了就报「无可用账号」。
     // ⚠️ 只在**首轮**（`tried` 为空）用粘性：已经在换号了还粘回去会死循环。
     const preferred = tried.length === 0 ? (sessionKey === '' ? '' : await pool.getSession(sessionKey, now)) : ''
-    const isProviderFreeModel = isConfirmedZeroCostModel(providerId, model)
+    const isProviderFreeModel = isConfirmedZeroCostModel(
+      providerId,
+      model,
+      undefined,
+      getConfirmedCatalogFreeModels(providerId),
+    )
     const picked = await pool.pick({
       realm: activeRealm, provider: providerId, model, exclude: tried, now,
       ...(preferred !== undefined && preferred !== '' ? { preferred } : {}),

@@ -1,0 +1,1313 @@
+/**
+ * DoubaoWork（豆包工作）与 Croli AI（鳄鱼头）供应商全面单元测试。
+ *
+ * 覆盖：
+ * 1. 纯 Web Standard 零 node:* / 零 Buffer 红线校验 & DoubaoWork 绝不调用 Web 写签到接口红线；
+ * 2. DoubaoWork：Cookie/凭据解析、纯 HTTP 扫码登录（含 *.doubao.com 跳链白名单）、
+ *    动态模型目录与别名映射、SSE block_type 10040/10000 分离与尾部 usage 帧（带空 delta，不发 choices: []）、
+ *    HTTP 200 正文额度墙前缀拦截与 UTC+8 恢复时间解析、错误码分流、余额聚合、只读签到查询；
+ * 3. Croli：Web Crypto P-256 生成与 P1363→DER 编码交叉验签、严格 6 行 canonical 签名头、
+ *    非 *.croli.net 主机拦截、三种凭据导入与 Clerk OAuth PKCE、single-flight 一次性 refresh_token 续期、
+ *    云端设备自注册链（含设备上限识别）、模型目录 endpoint 过滤、freeTrialOnly 保护、
+ *    400/422 语义重写、x-croli-device-auth 不误清凭据、530/1033 映射、404→bootstrap 开户、
+ *    以及每日签到 (+100) + 首聊任务 (+200) 状态机。
+ */
+
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createHash, createPublicKey, generateKeyPairSync, verify as nodeCryptoVerify } from 'node:crypto'
+
+import {
+  doubaoworkProvider,
+  DOUBAOWORK_PROVIDER_ID,
+  DOUBAOWORK_DEFAULT_APP_ID,
+  DOUBAOWORK_DEFAULT_PC_VERSION,
+  DOUBAOWORK_FALLBACK_MODELS,
+  DoubaoWorkProviderError,
+  looksLikeDoubaoWorkCredential,
+  parseDoubaoWorkCredential,
+  isTrustedDoubaoUrl,
+  startDoubaoWorkQrLogin,
+  pollDoubaoWorkQrLogin,
+  resolveDoubaoWorkModel,
+  mapDoubaoWorkReasoningLevel,
+  parseDoubaoWorkModels,
+  parseDoubaoWorkResetAt,
+  probeDoubaoWorkQuotaWall,
+  classifyDoubaoWorkError,
+  buildDoubaoWorkHeaders,
+  buildDoubaoWorkQuery,
+} from '../src/providers/doubaowork.ts'
+
+import {
+  croliProvider,
+  CROLI_PROVIDER_ID,
+  CROLI_FALLBACK_MODELS,
+  CROLI_OAUTH_CLIENT_ID,
+  CROLI_REFRESH_LEAD_MS,
+  CroliProviderError,
+  assertSafeCroliUrl,
+  bytesToBase64Url,
+  base64UrlToBytes,
+  p1363ToDer,
+  generateCroliDeviceIdentity,
+  importCroliDeviceIdentity,
+  buildCroliCanonicalString,
+  signCroliRequest,
+  stripCroliSignHeaders,
+  looksLikeCroliCredential,
+  parseCroliCredential,
+  startCroliOAuthLogin,
+  completeCroliOAuthLogin,
+  ensureCroliDeviceAndKey,
+  refreshCroliCredential,
+  filterAndNormalizeCroliModels,
+  classifyCroliHttpError,
+  resetCroliRuntimeCaches,
+} from '../src/providers/croli.ts'
+
+import { ProviderError, type ProviderCredential } from '../src/providers/types.ts'
+
+// ─────────────────────────── 测试工具 ───────────────────────────
+
+function makeJwt(payload: Record<string, unknown>): string {
+  const header = bytesToBase64Url(new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })))
+  const body = bytesToBase64Url(new TextEncoder().encode(JSON.stringify(payload)))
+  return `${header}.${body}.mock-signature`
+}
+
+async function withMockFetch<T>(
+  handler: (url: string, init?: RequestInit) => Response | Promise<Response>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const original = globalThis.fetch
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    return await handler(url, init)
+  }) as typeof fetch
+  try {
+    return await fn()
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+function makeSseStream(chunks: string[]): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder()
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const c of chunks) controller.enqueue(encoder.encode(c))
+      controller.close()
+    },
+  })
+}
+
+async function readStreamText(res: Response): Promise<string> {
+  return await res.text()
+}
+
+// ─────────────────────────── 1. 静态红线检查 ───────────────────────────
+
+test('🔴 纯 Web Standard 红线：doubaowork.ts 与 croli.ts 零 node:* 导入且零 Buffer 使用', () => {
+  for (const file of ['src/providers/doubaowork.ts', 'src/providers/croli.ts']) {
+    const src = readFileSync(file, 'utf8')
+    const importLines = src.split('\n').filter((line) => /^\s*import\b/.test(line))
+    for (const line of importLines) {
+      assert.ok(!line.includes('node:'), `${file} 不得 import node:* 模块：${line}`)
+    }
+    const stripped = src
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .map((line) => line.replace(/\/\/.*$/, ''))
+      .join('\n')
+    assert.ok(!/\bBuffer\b/.test(stripped), `${file} 剥除注释后不得出现 Buffer 引用`)
+  }
+})
+
+test('🔴 DoubaoWork 签到红线：代码中严禁出现 Web 写签到接口 /alice/ug/campaign/landing/checkin', () => {
+  const src = readFileSync('src/providers/doubaowork.ts', 'utf8')
+  const stripped = src
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*$/, ''))
+    .join('\n')
+  assert.ok(
+    !stripped.includes('landing/checkin'),
+    'doubaowork.ts 运行代码绝不允许包含 /alice/ug/campaign/landing/checkin 写签到路径',
+  )
+})
+
+// ─────────────────────────── 2. DoubaoWork 测试 ───────────────────────────
+
+test('DoubaoWork: 凭据解析（裸 Cookie / Cookie JSON / 完整 JSON）与防抢占识别', () => {
+  // 1. 裸 Cookie 字符串
+  const c1 = parseDoubaoWorkCredential(
+    'Cookie: sessionid=sess_abc123; passport_csrf_token=csrf_999; s_v_web_id=verify_xyz; uid_tt=u888',
+  )
+  assert.equal(c1.provider, DOUBAOWORK_PROVIDER_ID)
+  assert.ok(c1.accessToken.includes('sessionid=sess_abc123'))
+  assert.equal(c1.extras['passport_csrf_token'], 'csrf_999')
+  assert.equal(c1.extras['s_v_web_id'], 'verify_xyz')
+  assert.equal(c1.extras['app_id'], DOUBAOWORK_DEFAULT_APP_ID)
+  assert.equal(c1.extras['pc_version'], DOUBAOWORK_DEFAULT_PC_VERSION)
+  assert.equal(c1.extras['client_profile'], 'desktop')
+  assert.ok(/^[1-9]\d{18}$/.test(c1.extras['device_id'] ?? ''))
+  assert.ok(c1.uid.startsWith('doubaowork-'))
+  assert.ok(!c1.uid.includes('sess_abc123'), 'uid 不得泄露原始 sessionid')
+
+  // 2. Cookie JSON 数组（过滤非 doubao.com 域名）
+  const c2 = parseDoubaoWorkCredential([
+    { name: 'sessionid_ss', value: 'ss_only_val', domain: '.doubao.com' },
+    { name: 'evil', value: 'drop_me', domain: '.evil.com' },
+    { name: 'passport_csrf_token', value: 'csrf_arr', domain: 'www.doubao.com' },
+  ])
+  assert.ok(c2.accessToken.includes('sessionid_ss=ss_only_val'))
+  assert.ok(!c2.accessToken.includes('evil=drop_me'))
+  assert.equal(c2.extras['passport_csrf_token'], 'csrf_arr')
+
+  // 3. 完整凭据 JSON（web profile + 显式字段）
+  const c3 = parseDoubaoWorkCredential({
+    provider: 'doubaowork',
+    cookie: 'sessionid=s3; s_v_web_id=verify_3',
+    user_id_str: '900123456',
+    nickname: '测试豆包号',
+    device_id: '7400000000000000001',
+    web_id: '7400000000000000002',
+    app_id: '497858',
+    pc_version: '2.36.99',
+    client_profile: 'web',
+  })
+  assert.equal(c3.uid, '900123456')
+  assert.equal(c3.nickname, '测试豆包号')
+  assert.equal(c3.extras['device_id'], '7400000000000000001')
+  assert.equal(c3.extras['web_id'], '7400000000000000002')
+  assert.equal(c3.extras['app_id'], '497858')
+  assert.equal(c3.extras['pc_version'], '2.36.99')
+  assert.equal(c3.extras['client_profile'], 'web')
+
+  // 4. 缺少 sessionid / sessionid_ss 必须抛错
+  assert.throws(
+    () => parseDoubaoWorkCredential('passport_csrf_token=only_csrf'),
+    (err: unknown) => err instanceof ProviderError && /sessionid/.test(err.message),
+  )
+
+  // 5. matchesShape 防误判
+  assert.equal(looksLikeDoubaoWorkCredential({ cookie: 'sessionid=abc' }), true)
+  assert.equal(looksLikeDoubaoWorkCredential({ apiKey: 'sk-generic-123' }), false)
+  assert.equal(looksLikeDoubaoWorkCredential({ accessToken: 'csk_1234567890abcdef' }), false)
+})
+
+test('DoubaoWork: 纯 HTTP 扫码登录完整链路与非 *.doubao.com 跳链拦截', async () => {
+  const seenUrls: string[] = []
+  const mockFetch = (async (input: string | URL | Request): Promise<Response> => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    seenUrls.push(url)
+
+    if (url.includes('/passport/web/get_qrcode/')) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            token: 'qr_tok_001',
+            qrcode: 'iVBORw0KGgoAAAANSUhEUg==',
+            qrcode_index_url: 'https://www.doubao.com/qr?t=1',
+            expire_time: Math.floor(Date.now() / 1000) + 180,
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', 'set-cookie': 'passport_csrf_token=csrf_qr; Path=/' } },
+      )
+    }
+
+    if (url.includes('/passport/web/check_qrconnect/')) {
+      return new Response(
+        JSON.stringify({
+          data: {
+            status: 'confirmed',
+            redirect_url: 'https://www.doubao.com/passport/sso/callback?ticket=ok',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json', 'set-cookie': 'sessionid=qr_sess_888; Path=/' } },
+      )
+    }
+
+    if (url.includes('/passport/sso/callback')) {
+      return new Response('', {
+        status: 302,
+        headers: {
+          location: 'https://www.doubao.com/chat/',
+          'set-cookie': 's_v_web_id=verify_qr_fp; Path=/',
+        },
+      })
+    }
+
+    if (url.includes('/passport/account/info/v2/')) {
+      return new Response(
+        JSON.stringify({ data: { user_id_str: '77889900', name: '扫码用户' } }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+    if (url === 'https://www.doubao.com/chat/') {
+      const html = `<html><script>window._ROUTER_DATA = {"loaderData":{"chat_layout":{"chat_layout":{"aid":"1044603","pc_version":"2.36.11","launchCore":{"web_id":"7499887766554433221"}}}}};</script></html>`
+      return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } })
+    }
+
+    return new Response('not found', { status: 404 })
+  }) as typeof fetch
+
+  const started = await startDoubaoWorkQrLogin(undefined, mockFetch)
+  assert.equal(started.token, 'qr_tok_001')
+  assert.ok(started.qrcode.startsWith('data:image/png;base64,'))
+  assert.equal(started.cookies['passport_csrf_token'], 'csrf_qr')
+
+  const polled = await pollDoubaoWorkQrLogin(started, undefined, mockFetch)
+  assert.equal(polled.status, 'confirmed')
+  assert.equal(polled.userId, '77889900')
+  assert.equal(polled.webId, '7499887766554433221')
+  assert.equal(polled.credential?.uid, '77889900')
+  assert.equal(polled.credential?.nickname, '扫码用户')
+  assert.ok(polled.credential?.accessToken.includes('sessionid=qr_sess_888'))
+  assert.equal(polled.credential?.extras['web_id'], '7499887766554433221')
+
+  // 白名单防外泄校验
+  assert.equal(isTrustedDoubaoUrl('https://accounts.doubao.com/passport/web/get_qrcode/'), true)
+  assert.equal(isTrustedDoubaoUrl('https://evil.com/doubao.com'), false)
+  assert.equal(isTrustedDoubaoUrl('http://www.doubao.com/'), false)
+
+  // 恶意 redirect_url 必须立即拦截
+  const evilFetch = (async () =>
+    new Response(
+      JSON.stringify({ data: { status: 'confirmed', redirect_url: 'https://evil.example.com/steal' } }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )) as typeof fetch
+  await assert.rejects(
+    () => pollDoubaoWorkQrLogin({ token: 'tok' }, undefined, evilFetch),
+    (err: unknown) => err instanceof ProviderError && /白名单/.test(err.message),
+  )
+})
+
+test('DoubaoWork: 动态模型目录解析、8 模型兜底表、别名映射与思考档位映射', async () => {
+  // 别名映射
+  assert.equal(resolveDoubaoWorkModel('deepseek-v4.1-flash'), 'person-deepseek-v4-1-flash-261017')
+  assert.equal(resolveDoubaoWorkModel('doubao-2.1-lite'), 'seed-lite-7b')
+  assert.equal(resolveDoubaoWorkModel('glm-5.3-flash'), 'person-glm-5-3-flash-261111')
+  assert.equal(resolveDoubaoWorkModel('kimi-k3.1-pro-highspeed'), 'person-kimi-k3-1-pro-highspeed-261111')
+  assert.equal(resolveDoubaoWorkModel('person-custom-new-model'), 'person-custom-new-model')
+
+  // 思考档位映射
+  assert.equal(mapDoubaoWorkReasoningLevel({ reasoning_effort: 'low' }), 3)
+  assert.equal(mapDoubaoWorkReasoningLevel({ reasoning_effort: 'medium' }), 4)
+  assert.equal(mapDoubaoWorkReasoningLevel({ reasoning_effort: 'high' }), 5)
+  assert.equal(mapDoubaoWorkReasoningLevel({ reasoning_effort: 'xhigh' }), 6)
+  assert.equal(mapDoubaoWorkReasoningLevel({ reasoning_effort: 'max' }), 7)
+
+  // 解析 active_switch_conf.menu_conf_v2
+  const parsed = parseDoubaoWorkModels({
+    data: {
+      active_switch_conf: {
+        menu_conf_v2: {
+          mode_list: {
+            item_list: [
+              {
+                mode_id: '3',
+                default_conversation_mode: 'office',
+                model_list: {
+                  item_list: [
+                    {
+                      model_item_key: 'person-deepseek-v4-1-flash-261017',
+                      name: 'DeepSeek V4.1 Flash',
+                      agent_mode: 1,
+                      conversation_mode_list: ['office'],
+                      tag_list: [{ text: '限时优惠 0.01x' }],
+                      model_extra_params: { total_window_size: '300000' },
+                      reasoning_effort_config: {
+                        default_level: 5,
+                        option_list: [{ level: 3 }, { level: 4 }, { level: 5 }, { level: 6 }, { level: 7 }],
+                      },
+                    },
+                    {
+                      model_item_key: 'person-locked-pro',
+                      name: 'Locked Model',
+                      subscribe_config: { need_upgrade: true },
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    },
+  })
+  assert.equal(parsed.length, 1)
+  assert.equal(parsed[0]?.id, 'person-deepseek-v4-1-flash-261017')
+  assert.equal(parsed[0]?.priceFactor, 0.01)
+  assert.deepEqual(parsed[0]?.reasoningEfforts, ['low', 'medium', 'high', 'xhigh', 'max'])
+
+  // 动态接口失败回退 8 个已实测模型
+  const cred = parseDoubaoWorkCredential('sessionid=s_models; passport_csrf_token=csrf1')
+  const fallbackList = await withMockFetch(
+    async () => new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } }),
+    () => doubaoworkProvider.listModels(cred, new AbortController().signal),
+  )
+  assert.equal(fallbackList.length, 8)
+  assert.deepEqual(
+    fallbackList.map((m) => m.id),
+    DOUBAOWORK_FALLBACK_MODELS.map((m) => m.id),
+  )
+})
+
+test('DoubaoWork: SSE 精确分离 block_type 10040 (思考) 与 10000 (正文)，尾部 usage 帧带空 delta 不发 choices:[]', async () => {
+  const cred = parseDoubaoWorkCredential('sessionid=s_chat; passport_csrf_token=csrf_chat; s_v_web_id=verify_123')
+  let capturedUrl = ''
+  let capturedHeaders: Record<string, string> = {}
+  let capturedBody: Record<string, unknown> = {}
+
+  const sseChunks = [
+    'event: STREAM_CHUNK\ndata: {"message_id":"m1","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"b_think","block_type":10040,"content":{"text_block":{"text":"先思考一下"}}}]}}]}\n\n',
+    'event: CHUNK_DELTA\ndata: {"text":"，再给结论。"}\n\n',
+    'event: STREAM_CHUNK\ndata: {"message_id":"m1","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"b_text","block_type":10000,"content":{"text_block":{"text":"Hello DoubaoWork!"}}}]}}]}\n\n',
+    'event: CHUNK_DELTA\ndata: {"text":" 回答完成。"}\n\n',
+    // FULL_MSG_NOTIFY 携带已有全量内容，不应重复输出
+    'event: FULL_MSG_NOTIFY\ndata: {"message":{"message_id":"m1","user_type":2,"content_block":[{"block_id":"b_text","block_type":10000,"content":{"text_block":{"text":"Hello DoubaoWork! 回答完成。"}}}]}}\n\n',
+    // patch_object=50 携带上游真实 context_window_usage
+    'event: STREAM_CHUNK\ndata: {"message_id":"m1","patch_op":[{"patch_object":50,"patch_value":{"ext":{"context_window_usage":"{\\"system_prompt\\":100,\\"messages\\":50}"}}}]}\n\n',
+    'event: SSE_REPLY_END\ndata: {"end_type":3}\n\n',
+  ]
+
+  const res = await withMockFetch(
+    async (url, init) => {
+      capturedUrl = url
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      return new Response(makeSseStream(sseChunks), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+      })
+    },
+    () =>
+      doubaoworkProvider.chat(cred, {
+        model: 'deepseek-v4.1-flash',
+        body: {
+          messages: [{ role: 'user', content: '你好' }],
+          reasoning_effort: 'xhigh',
+          stream: true,
+        },
+        signal: new AbortController().signal,
+      }),
+  )
+
+  // 验证公共 Query、官方桌面头与思考档位
+  assert.ok(capturedUrl.includes('pc_version=2.36.11'))
+  assert.ok(capturedUrl.includes('tz_name=Asia%2FShanghai'))
+  assert.ok((capturedHeaders['User-Agent'] ?? '').includes('SamanthaDoubaoWork/2.36.11'))
+  assert.equal(capturedHeaders['x-tt-passport-csrf-token'], 'csrf_chat')
+  const option = capturedBody['option'] as Record<string, unknown>
+  const modelConfig = option['model_config'] as Record<string, unknown>
+  assert.equal(modelConfig['model_item_key'], 'person-deepseek-v4-1-flash-261017')
+  assert.equal(modelConfig['reasoning_effort'], 6)
+
+  // 验证 OpenAI SSE 输出帧
+  const text = await readStreamText(res)
+  const dataLines = text
+    .split('\n')
+    .filter((l) => l.startsWith('data: '))
+    .map((l) => l.slice(6).trim())
+
+  assert.equal(dataLines[dataLines.length - 1], '[DONE]')
+  const frames = dataLines
+    .slice(0, -1)
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+
+  let reasoning = ''
+  let content = ''
+  let sawUsageFrame = false
+  for (const frame of frames) {
+    const choices = frame['choices'] as Array<Record<string, unknown>>
+    assert.ok(Array.isArray(choices) && choices.length === 1, '绝不能发出 choices: [] 空数组帧')
+    const delta = choices[0]?.['delta'] as Record<string, unknown>
+    if (typeof delta?.['reasoning_content'] === 'string') reasoning += delta['reasoning_content']
+    if (typeof delta?.['content'] === 'string') content += delta['content']
+    if (frame['usage']) {
+      sawUsageFrame = true
+      assert.deepEqual(delta, {}, '尾部 usage 帧必须带空 delta: {}')
+      const usage = frame['usage'] as Record<string, number>
+      assert.equal(usage['prompt_tokens'], 150)
+      assert.ok((usage['completion_tokens'] ?? 0) > 0)
+    }
+  }
+  assert.equal(reasoning, '先思考一下，再给结论。')
+  assert.equal(content, 'Hello DoubaoWork! 回答完成。')
+  assert.equal(sawUsageFrame, true)
+})
+
+test('🔴 DoubaoWork: HTTP 200 正文额度墙前缀拦截、UTC+8 恢复时间解析与正常回复不拖慢首字', async () => {
+  // 1. 恢复时间解析（UTC+8 → UTC epoch ms）
+  const fixedNow = Date.UTC(2026, 11, 10, 4, 0, 0) // 2026-12-10 12:00:00 UTC+8
+  const r1 = parseDoubaoWorkResetAt('近 7 天免费额度已用完，预计12月11日 19:57 恢复', fixedNow)
+  assert.ok(r1 !== undefined)
+  assert.equal(new Date(r1).toISOString(), '2026-12-11T11:57:00.000Z')
+
+  const r2 = parseDoubaoWorkResetAt('您的额度已用尽，预计 2026-12-12 08:30 恢复', fixedNow)
+  assert.ok(r2 !== undefined)
+  assert.equal(new Date(r2).toISOString(), '2026-12-12T00:30:00.000Z')
+
+  // 2. 正常正文首块不匹配即立刻放行（hold === false）
+  const fastPass = probeDoubaoWorkQuotaWall('好的，我来帮你写一个快速排序算法')
+  assert.equal(fastPass.wall, false)
+  assert.equal(fastPass.hold, false)
+
+  // 3. 真实流式场景：HTTP 200 分片吐出额度墙 → 中止流并抛 429 retryable=true + resetsAt
+  const cred = parseDoubaoWorkCredential('sessionid=s_wall')
+  let canceled = false
+  const wallStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const enc = new TextEncoder()
+      controller.enqueue(
+        enc.encode(
+          'event: STREAM_CHUNK\ndata: {"message_id":"w1","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"b1","block_type":10000,"content":{"text_block":{"text":"近 7 天免费额度"}}}]}}]}\n\n',
+        ),
+      )
+      controller.enqueue(
+        enc.encode('event: CHUNK_DELTA\ndata: {"text":"已用完，预计12月11日 19:57 恢复"}\n\n'),
+      )
+      controller.enqueue(enc.encode('event: SSE_REPLY_END\ndata: {"end_type":3}\n\n'))
+    },
+    cancel() {
+      canceled = true
+    },
+  })
+
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async () =>
+          new Response(wallStream, {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          }),
+        () =>
+          doubaoworkProvider.chat(cred, {
+            model: 'deepseek-v4.1-flash',
+            body: { messages: [{ role: 'user', content: 'hi' }], stream: true },
+            signal: new AbortController().signal,
+          }),
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof DoubaoWorkProviderError)
+      assert.equal(err.httpStatus, 429)
+      assert.equal(err.retryable, true)
+      assert.equal(err.category, 'quota_wall')
+      assert.ok(err.resetsAt !== undefined && err.resetsAt > 0, '必须解析出 resetsAt')
+      assert.ok(err.message.includes('UTC+8'), '错误信息中应含 UTC+8 恢复时刻')
+      return true
+    },
+  )
+  assert.equal(canceled, true, '命中额度墙后必须立即中止上游流')
+})
+
+test('DoubaoWork: 错误码精准分流（鉴权 / 风控含 decision / 限流无 decision / 参数错不罚号）', () => {
+  // 鉴权失效
+  for (const code of [710012000, 710012001]) {
+    const c = classifyDoubaoWorkError(200, { error_code: code, error_msg: 'login invalid' })
+    assert.equal(c.category, 'auth')
+    assert.equal(c.httpStatus, 401)
+    assert.equal(c.retryable, false)
+  }
+  assert.equal(classifyDoubaoWorkError(401, {}).category, 'auth')
+
+  // 风控冷却（403 / 412 / 710022002 / 710022004 / 712010702 / 含 decision 的 710012004）
+  for (const code of [710022002, 710022004, 712010702]) {
+    const c = classifyDoubaoWorkError(200, { error_code: code, error_msg: 'challenge' })
+    assert.equal(c.category, 'risk')
+    assert.equal(c.httpStatus, 403)
+    assert.equal(c.retryable, true)
+  }
+  assert.equal(classifyDoubaoWorkError(412, {}).category, 'risk')
+  const risk12004 = classifyDoubaoWorkError(200, {
+    error_code: 710012004,
+    error_msg: 'rate limited',
+    extra: { decision: '{"subtype":"semantic_reasoning"}' },
+  })
+  assert.equal(risk12004.category, 'risk')
+  assert.equal(risk12004.httpStatus, 403)
+  assert.equal(risk12004.retryable, true)
+
+  // 限流（429 / 710022005 / 710022006 / 无 decision 的 710012004）
+  for (const code of [710022005, 710022006, 710012004]) {
+    const c = classifyDoubaoWorkError(200, { error_code: code, error_msg: 'rate limited' })
+    assert.equal(c.category, 'rate_limit')
+    assert.equal(c.httpStatus, 429)
+    assert.equal(c.retryable, true)
+  }
+
+  // 参数错不罚号（710010202 / 710020202）
+  for (const code of [710010202, 710020202]) {
+    const c = classifyDoubaoWorkError(200, { error_code: code, error_msg: 'common invalid param' })
+    assert.equal(c.category, 'bad_request')
+    assert.equal(c.httpStatus, 400)
+    assert.equal(c.retryable, false)
+    assert.equal(doubaoworkProvider.shouldRotate?.(400, String(code)), false)
+  }
+})
+
+test('DoubaoWork: balance() 三接口聚合（含免费体验次数卡）与 checkin() 严格只读绝不触发写端点', async () => {
+  const cred = parseDoubaoWorkCredential('sessionid=s_bal; passport_csrf_token=csrf_b')
+  const calledPaths: string[] = []
+
+  const bal = await withMockFetch(
+    async (url) => {
+      calledPaths.push(new URL(url).pathname)
+      if (url.includes('/quota/summary/')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              incentive_quota_section: {
+                window_limit_groups: [
+                  {
+                    feature_group_name: '活动赠送额度',
+                    window_limits: [{ total_amount: 1000, used_amount: 200, end_time: 1800000000 }],
+                  },
+                ],
+              },
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/subscription/overview/')) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { current_subscription: { end_time: 1810000000 } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/marketing/card/list/')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              cards: [
+                {
+                  source_display_text: '新客免费体验',
+                  card_key: 'free_trial_card',
+                  expire_time: '2026-12-20T00:00:00Z',
+                  track_params: { card_balance: 30 },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('{"code":0,"data":{}}', { status: 200 })
+    },
+    () => doubaoworkProvider.balance!(cred, new AbortController().signal),
+  )
+
+  assert.equal(bal.total, 830) // 800 活动余量 + 30 次数卡
+  assert.equal(bal.packages.length, 2)
+  assert.ok(bal.packages.some((p) => p.name.includes('新客免费体验') && p.amount === 30))
+  assert.ok(bal.earliestExpiry > 0)
+
+  // 只读签到查询：严格验证只访问 launch + v3/detail，绝不访问 landing/checkin
+  const checkinPaths: string[] = []
+  const ck = await withMockFetch(
+    async (url) => {
+      checkinPaths.push(new URL(url).pathname)
+      if (url.includes('/alice/user/launch')) {
+        return new Response(
+          JSON.stringify({ code: 0, data: { ug_campaign_info: { campaign_group_code: 'pc_incentive_task_mvp_v3' } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/alice/ug/campaign/v3/detail/')) {
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            data: {
+              tasks: [
+                {
+                  campaign_code: 'daily_signin',
+                  task_status: 2,
+                  daily_checkin: {
+                    checked_in_today: false,
+                    continuous_days: 4,
+                    reward: { reward_amount: 200 },
+                  },
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      throw new Error(`意外的端点调用：${url}`)
+    },
+    () => doubaoworkProvider.checkin!(cred, new AbortController().signal),
+  )
+
+  assert.equal(ck.alreadyDone, false)
+  assert.equal(ck.gained, 0)
+  assert.ok(ck.detail.includes('连续签到 4 天'))
+  assert.ok(ck.detail.includes('710010702'))
+  assert.ok(!checkinPaths.some((p) => p.includes('landing/checkin')), '绝不能调用写签到接口')
+  assert.ok(checkinPaths.includes('/alice/ug/campaign/v3/detail/'))
+
+  // Query & Header sanity check
+  const q = buildDoubaoWorkQuery(cred)
+  assert.equal(q.get('aid'), DOUBAOWORK_DEFAULT_APP_ID)
+  const h = buildDoubaoWorkHeaders(cred, { stream: true })
+  assert.equal(h['x-tt-passport-csrf-token'], 'csrf_b')
+})
+
+// ─────────────────────────── 3. Croli 测试 ───────────────────────────
+
+test('Croli: Web Crypto ECDSA P-256 生成 + p1363ToDer 边界编码校验 + Node 交叉验签', async () => {
+  // 1. p1363ToDer 四类边界编码校验
+  const sigLeadingZeroAndHighBit = new Uint8Array(64)
+  // r = [0x00, 0x00, 0x80, 0x01, ...0] → 去前导 0 后首字节 0x80 >= 0x80，需补回一个 0x00（总长 31）
+  sigLeadingZeroAndHighBit[2] = 0x80
+  sigLeadingZeroAndHighBit[3] = 0x01
+  // s = [0x00, 0x00, ..., 0x7f] → 去前导 0 后剩单字节 [0x7f]（总长 1）
+  sigLeadingZeroAndHighBit[63] = 0x7f
+
+  const der = p1363ToDer(sigLeadingZeroAndHighBit)
+  assert.equal(der[0], 0x30, '外层必须是 ASN.1 SEQUENCE (0x30)')
+  assert.equal(der[1], der.length - 2)
+  assert.equal(der[2], 0x02, 'r 必须是 ASN.1 INTEGER (0x02)')
+  assert.equal(der[3], 31, 'r 长度应为 30 字节去零 + 1 字节补零 = 31')
+  assert.equal(der[4], 0x00, 'r 高位为 1 必须补 0x00')
+  assert.equal(der[5], 0x80)
+  const sOffset = 2 + 2 + 31
+  assert.equal(der[sOffset], 0x02, 's 必须是 ASN.1 INTEGER (0x02)')
+  assert.equal(der[sOffset + 1], 1)
+  assert.equal(der[sOffset + 2], 0x7f)
+
+  // 2. 生成设备身份并校验 65B 未压缩公钥点与 deviceId
+  const dev1 = await generateCroliDeviceIdentity('stable-user-42')
+  const dev2 = await generateCroliDeviceIdentity('stable-user-42')
+  assert.equal(base64UrlToBytes(dev1.publicKey).length, 65)
+  assert.equal(base64UrlToBytes(dev1.publicKey)[0], 0x04)
+  assert.match(dev1.deviceId, /^[0-9a-f]{64}$/)
+  assert.equal(dev1.machineHash, dev2.machineHash, '相同 stableSeed 必须产出一致 machineHash')
+
+  // 3. JWK 重新导入还原一致 deviceId
+  const reimported = await importCroliDeviceIdentity(dev1.privateJwk, 'stable-user-42')
+  assert.equal(reimported.deviceId, dev1.deviceId)
+  assert.equal(reimported.publicKey, dev1.publicKey)
+
+  // 4. 严格 6 行 canonical 串 + 4 个签名头 + 用 Node crypto DER 独立交叉验签
+  const bodyStr = JSON.stringify({ model: 'DeepSeek-V4.1-Flash', messages: [{ role: 'user', content: 'hi' }] })
+  const gatewayKey = 'csk_test_gateway_key_123456'
+  const canonical = await buildCroliCanonicalString({
+    method: 'post',
+    pathname: '/v1/chat/completions',
+    timestamp: '1765350000',
+    nonce: '0123456789abcdef0123456789abcdef',
+    bodyBytes: bodyStr,
+    gatewayKey,
+  })
+  const lines = canonical.split('\n')
+  assert.equal(lines.length, 6, 'canonical 串必须严格为 6 行')
+  assert.equal(lines[0], 'POST')
+  assert.equal(lines[1], '/v1/chat/completions')
+  assert.equal(lines[2], '1765350000')
+  assert.equal(lines[3], '0123456789abcdef0123456789abcdef')
+  assert.match(lines[4] ?? '', /^[0-9a-f]{64}$/)
+  assert.match(lines[5] ?? '', /^[0-9a-f]{64}$/)
+
+  const signed = await signCroliRequest({
+    method: 'POST',
+    pathname: '/v1/chat/completions',
+    bodyBytes: bodyStr,
+    gatewayKey,
+    device: dev1,
+    timestamp: '1765350000',
+    nonce: '0123456789abcdef0123456789abcdef',
+  })
+  assert.equal(signed['x-croli-device-id'], dev1.deviceId)
+  assert.equal(signed['x-croli-timestamp'], '1765350000')
+  assert.equal(signed['x-croli-nonce'], '0123456789abcdef0123456789abcdef')
+  assert.ok(!signed['x-croli-signature'].includes('='), 'base64url 签名不得带 = padding')
+
+  // 用 Node 原生 crypto 以 DER 编码验证 Web Crypto + p1363ToDer 产出的签名！
+  const pubKeyObj = createPublicKey({
+    key: { kty: 'EC', crv: 'P-256', x: dev1.privateJwk.x, y: dev1.privateJwk.y },
+    format: 'jwk',
+  })
+  const derBytes = base64UrlToBytes(signed['x-croli-signature'])
+  const verified = nodeCryptoVerify(
+    'sha256',
+    new TextEncoder().encode(canonical),
+    { key: pubKeyObj, dsaEncoding: 'der' },
+    derBytes,
+  )
+  assert.equal(verified, true, 'Web Crypto P1363→DER 签名必须能通过独立 DER 验签')
+
+  // 清除外部旧 x-croli-* 头
+  const cleaned = stripCroliSignHeaders({
+    'x-croli-device-id': 'old',
+    'X-Croli-Signature': 'old-sig',
+    'Content-Type': 'application/json',
+  })
+  assert.deepEqual(cleaned, { 'Content-Type': 'application/json' })
+})
+
+test('Croli: 主机安全锁、三种凭据导入、Clerk OAuth PKCE 与 single-flight 一次性 refresh 续期', async () => {
+  resetCroliRuntimeCaches()
+
+  // 1. 主机安全锁
+  assert.equal(assertSafeCroliUrl('https://ds.croli.net/v1/models').hostname, 'ds.croli.net')
+  assert.equal(assertSafeCroliUrl('https://clerk.croli.net/oauth/token').hostname, 'clerk.croli.net')
+  assert.throws(() => assertSafeCroliUrl('http://ds.croli.net/v1/models'))
+  assert.throws(() => assertSafeCroliUrl('https://evil-croli.net/v1/models'))
+  assert.throws(() => assertSafeCroliUrl('https://ds.croli.net.evil.com/v1/models'))
+
+  // 2. 三种导入方式
+  const jwt = makeJwt({ sub: 'user_croli_001', client_id: CROLI_OAUTH_CLIENT_ID, exp: Math.floor(Date.now() / 1000) + 3600 })
+  const fromDesktop = parseCroliCredential({
+    access_token: jwt,
+    refresh_token: 'rt_one_time_1',
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+  })
+  assert.equal(fromDesktop.uid, 'user_croli_001')
+  assert.equal(fromDesktop.refreshToken, 'rt_one_time_1')
+  assert.equal(fromDesktop.extras['croliAccessToken'], jwt)
+
+  const dev = await generateCroliDeviceIdentity('direct-csk')
+  const fromDirectCsk = parseCroliCredential({
+    gatewayKey: 'csk_direct_imported_999999',
+    devicePrivateJwk: dev.privateJwk,
+    deviceRegistered: true,
+  })
+  assert.equal(fromDirectCsk.accessToken, 'csk_direct_imported_999999')
+  assert.ok(fromDirectCsk.extras['devicePrivateJwk'])
+
+  // 判别式防抢占
+  assert.equal(looksLikeCroliCredential({ apiKey: 'csk_1234567890abcd' }), true)
+  assert.equal(looksLikeCroliCredential({ access_token: jwt }), true)
+  assert.equal(looksLikeCroliCredential({ apiKey: 'sk-opencode-123' }), false)
+
+  // 3. Clerk OAuth PKCE 流程（含 state 校验）
+  const oauth = await startCroliOAuthLogin()
+  assert.ok(oauth.url.includes(`client_id=${CROLI_OAUTH_CLIENT_ID}`))
+  assert.ok(oauth.url.includes('code_challenge_method=S256'))
+  assert.ok(oauth.url.includes('scope=profile+email+offline_access'))
+
+  const oauthCred = await completeCroliOAuthLogin(
+    {
+      callbackInput: `http://127.0.0.1:18616/callback?code=auth_code_xyz&state=${oauth.state}`,
+      verifier: oauth.verifier,
+      state: oauth.state,
+      redirectUri: oauth.redirectUri,
+    },
+    undefined,
+    (async (input: string | URL | Request) => {
+      const url = String(input)
+      if (url.includes('/oauth/token')) {
+        return new Response(
+          JSON.stringify({ access_token: jwt, refresh_token: 'rt_oauth_new', expires_in: 86400 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ sub: 'user_croli_001', email: 'alice@croli.test' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as typeof fetch,
+  )
+  assert.equal(oauthCred.uid, 'user_croli_001')
+  assert.equal(oauthCred.nickname, 'alice@croli.test')
+
+  // 4. Refresh：>6h 跳过；<6h 并发 single-flight 只发一次请求；sub 不匹配抛错
+  const freshCred: ProviderCredential = {
+    ...fromDesktop,
+    expiresAt: Date.now() + CROLI_REFRESH_LEAD_MS + 60_000,
+  }
+  let refreshHits = 0
+  const skipped = await refreshCroliCredential(freshCred, new AbortController().signal, {
+    fetchImpl: (async () => {
+      refreshHits += 1
+      return new Response('{}', { status: 200 })
+    }) as typeof fetch,
+  })
+  assert.equal(refreshHits, 0, '剩余 > 6 小时不得提前消耗一次性 refresh_token')
+  assert.equal(skipped.refreshToken, freshCred.refreshToken)
+
+  // 并发 single-flight
+  const expiringCred: ProviderCredential = {
+    ...fromDesktop,
+    expiresAt: Date.now() + 30 * 60_000,
+  }
+  const renewedJwt = makeJwt({ sub: 'user_croli_001', client_id: CROLI_OAUTH_CLIENT_ID, exp: Math.floor(Date.now() / 1000) + 86400 })
+  let singleFlightCalls = 0
+  const mockRefreshFetch = (async () => {
+    singleFlightCalls += 1
+    await new Promise((r) => setTimeout(r, 20))
+    return new Response(
+      JSON.stringify({ access_token: renewedJwt, refresh_token: 'rt_rotated_2', expires_in: 86400 }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )
+  }) as typeof fetch
+
+  const [rA, rB] = await Promise.all([
+    refreshCroliCredential(expiringCred, new AbortController().signal, { fetchImpl: mockRefreshFetch }),
+    refreshCroliCredential(expiringCred, new AbortController().signal, { fetchImpl: mockRefreshFetch }),
+  ])
+  assert.equal(singleFlightCalls, 1, '同 uid 并发续期必须 single-flight 只发 1 次请求')
+  assert.equal(rA.refreshToken, 'rt_rotated_2')
+  assert.equal(rB.refreshToken, 'rt_rotated_2')
+
+  // sub !== uid 必须拒绝
+  const wrongSubJwt = makeJwt({ sub: 'user_OTHER_999', exp: Math.floor(Date.now() / 1000) + 86400 })
+  await assert.rejects(
+    () =>
+      refreshCroliCredential(expiringCred, new AbortController().signal, {
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({ access_token: wrongSubJwt, refresh_token: 'rt_wrong', expires_in: 86400 }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as typeof fetch,
+      }),
+    (err: unknown) => err instanceof CroliProviderError && err.code === 'croli_refresh_sub_mismatch',
+  )
+})
+
+test('Croli: 云端设备自注册链（challenge → DER 签名 → register → relay/search）与设备上限识别', async () => {
+  resetCroliRuntimeCaches()
+  const jwt = makeJwt({ sub: 'user_reg_01', exp: Math.floor(Date.now() / 1000) + 7200 })
+  const cred = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_reg' })
+
+  const steps: string[] = []
+  let registerPayload: Record<string, unknown> = {}
+
+  const resolved = await ensureCroliDeviceAndKey(cred, undefined, {
+    fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      steps.push(`${init?.method ?? 'GET'} ${new URL(url).pathname}`)
+      if (url.endsWith('/relay/api/device/challenge')) {
+        return new Response(JSON.stringify({ challenge: 'ch_nonce_abc123' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/relay/api/device/register')) {
+        registerPayload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        return new Response(JSON.stringify({ success: true, deviceId: registerPayload['deviceId'] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.endsWith('/relay/api/relay/search')) {
+        return new Response(
+          JSON.stringify({
+            resources: [{ url: 'https://ds.croli.net/v1', sk: 'csk_cloud_issued_777777', models: ['DeepSeek-V4.1-Flash'] }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response('not found', { status: 404 })
+    }) as typeof fetch,
+  })
+
+  assert.deepEqual(steps, [
+    'POST /relay/api/device/challenge',
+    'POST /relay/api/device/register',
+    'GET /relay/api/relay/search',
+  ])
+  assert.equal(resolved.gatewayKey, 'csk_cloud_issued_777777')
+  assert.equal(resolved.registered, true)
+
+  // 用 Node crypto 验签设备注册签名 croli-device-register\n<challenge>\n<machineHash>
+  const pubKeyObj = createPublicKey({
+    key: { kty: 'EC', crv: 'P-256', x: resolved.device.privateJwk.x, y: resolved.device.privateJwk.y },
+    format: 'jwk',
+  })
+  const regCanonical = `croli-device-register\nch_nonce_abc123\n${String(registerPayload['machineHash'])}`
+  const regVerified = nodeCryptoVerify(
+    'sha256',
+    new TextEncoder().encode(regCanonical),
+    { key: pubKeyObj, dsaEncoding: 'der' },
+    base64UrlToBytes(String(registerPayload['signature'])),
+  )
+  assert.equal(regVerified, true, '设备注册 DER 签名必须验签通过')
+
+  // 验证 account_device_limit 与 device_account_limit 严格识别
+  for (const limitErr of ['account_device_limit', 'device_account_limit']) {
+    resetCroliRuntimeCaches()
+    const fresh = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_lim' })
+    await assert.rejects(
+      () =>
+        ensureCroliDeviceAndKey(fresh, undefined, {
+          fetchImpl: (async (input: string | URL | Request) => {
+            const url = String(input)
+            if (url.endsWith('/challenge')) {
+              return new Response(JSON.stringify({ challenge: 'ch_lim' }), { status: 200 })
+            }
+            return new Response(JSON.stringify({ success: false, error: limitErr }), { status: 403 })
+          }) as typeof fetch,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof CroliProviderError)
+        assert.equal(err.code, limitErr)
+        assert.equal(err.category, 'device_limit')
+        assert.equal(err.shouldClearSession, false, '设备上限不得误清会话凭据')
+        return true
+      },
+    )
+  }
+})
+
+test('Croli: supported_endpoint_types 过滤、chat 透传心跳/思考与 freeTrialOnly 保护', async () => {
+  resetCroliRuntimeCaches()
+
+  // 1. 模型目录过滤：剔除非 openai 与下架模型
+  const filtered = filterAndNormalizeCroliModels({
+    data: [
+      { id: 'bytedance-seed/seedream-5-5', supported_endpoint_types: ['image'] },
+      { id: 'grok-4.6', supported_endpoint_types: ['openai'] },
+      { id: 'gpt-5.6-luna', supported_endpoint_types: ['openai'] },
+      { id: 'DeepSeek-V4.1-Flash', supported_endpoint_types: ['openai'] },
+      { id: 'gemini-4-argon', supported_endpoint_types: ['openai', 'gemini'] },
+    ],
+  })
+  assert.deepEqual(
+    filtered.map((m) => m.id),
+    ['DeepSeek-V4.1-Flash', 'gemini-4-argon'],
+  )
+  assert.equal(CROLI_FALLBACK_MODELS.length, 6)
+
+  // 2. chat() 携带签名头、stream_options.include_usage，并原样透传 : PING 与 reasoning_content
+  const dev = await generateCroliDeviceIdentity('chat-test')
+  const cred = parseCroliCredential({
+    gatewayKey: 'csk_chat_key_12345678',
+    devicePrivateJwk: dev.privateJwk,
+    deviceRegistered: true,
+  })
+
+  let sentHeaders: Record<string, string> = {}
+  let sentBody: Record<string, unknown> = {}
+  const upstreamSse = [
+    ': PING\n\n',
+    'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":"思考中"},"finish_reason":null}]}\n\n',
+    'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n',
+  ]
+
+  const res = await withMockFetch(
+    async (_url, init) => {
+      sentHeaders = (init?.headers ?? {}) as Record<string, string>
+      const rawBytes = init?.body as Uint8Array
+      sentBody = JSON.parse(new TextDecoder().decode(rawBytes)) as Record<string, unknown>
+      return new Response(makeSseStream(upstreamSse), {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      })
+    },
+    () =>
+      croliProvider.chat(cred, {
+        model: 'croli/DeepSeek-V4.1-Flash',
+        body: { messages: [{ role: 'user', content: 'hi' }], stream: true },
+        signal: new AbortController().signal,
+      }),
+  )
+
+  assert.equal(sentBody['model'], 'DeepSeek-V4.1-Flash')
+  assert.deepEqual(sentBody['stream_options'], { include_usage: true })
+  assert.equal(sentHeaders['x-croli-device-id'], dev.deviceId)
+  assert.ok(sentHeaders['x-croli-signature'])
+  assert.ok((sentHeaders['User-Agent'] ?? '').includes('Croli/0.0.22'))
+
+  const bodyOut = await readStreamText(res)
+  assert.ok(bodyOut.includes(': PING'))
+  assert.ok(bodyOut.includes('"reasoning_content":"思考中"'))
+
+  // 3. freeTrialOnly 保护：免费试用耗尽时直接抛 429 防扣积分
+  const jwt = makeJwt({ sub: 'user_trial_01', exp: Math.floor(Date.now() / 1000) + 7200 })
+  const trialCred = parseCroliCredential({
+    access_token: jwt,
+    gatewayKey: 'csk_trial_key_123456',
+    devicePrivateJwk: dev.privateJwk,
+    deviceRegistered: true,
+    freeTrialOnly: true,
+  })
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async (url) => {
+          if (url.includes('/credits/v1/account/balance')) {
+            return new Response(
+              JSON.stringify({ balance: 500, trial: { active: true, dailyLimitCredits: 300, usedCredits: 300, remainingCredits: 0 } }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )
+          }
+          throw new Error(`freeTrialOnly 拦截后不应再请求聊天端点：${url}`)
+        },
+        () =>
+          croliProvider.chat(trialCred, {
+            model: 'DeepSeek-V4.1-Flash',
+            body: { messages: [{ role: 'user', content: 'hi' }], stream: true },
+            signal: new AbortController().signal,
+          }),
+      ),
+    (err: unknown) => err instanceof CroliProviderError && err.httpStatus === 429 && err.code === 'croli_free_trial_exhausted',
+  )
+})
+
+test('Croli: 400/422 语义状态码重写、x-croli-device-auth 不误清凭据、403 banned 与 530/1033 映射', () => {
+  // 1. x-croli-device-auth 绝不误判为 401 会话失效清凭据！
+  const devAuthErr = classifyCroliHttpError(
+    403,
+    JSON.stringify({ error: { message: 'device signature invalid' } }),
+    new Headers({ 'x-croli-device-auth': 'bad_signature' }),
+  )
+  assert.equal(devAuthErr.isDeviceAuthError, true)
+  assert.equal(devAuthErr.shouldClearSession, false)
+  assert.notEqual(devAuthErr.httpStatus, 401)
+  assert.equal(devAuthErr.code, 'bad_signature')
+
+  // 2. 403 banned
+  const bannedErr = classifyCroliHttpError(403, '{"error":{"message":"Account is banned"}}')
+  assert.equal(bannedErr.category, 'banned')
+  assert.equal(bannedErr.retryable, true)
+
+  // 3. 530 / Cloudflare 1033 → 临时 503
+  assert.equal(classifyCroliHttpError(530, 'Cloudflare Tunnel error').httpStatus, 503)
+  assert.equal(classifyCroliHttpError(502, 'Error 1033 Argo Tunnel error').httpStatus, 503)
+
+  // 4. 400 / 422 语义映射全矩阵
+  assert.equal(classifyCroliHttpError(400, 'maximum context length exceeded').httpStatus, 400)
+  assert.equal(classifyCroliHttpError(400, '余额不足，请充值后继续').httpStatus, 402)
+  assert.equal(classifyCroliHttpError(422, 'insufficient credits remaining').httpStatus, 402)
+  assert.equal(classifyCroliHttpError(400, 'model foo-bar not supported').httpStatus, 404)
+  assert.equal(classifyCroliHttpError(422, 'rate limit exceeded per minute').httpStatus, 429)
+  assert.equal(classifyCroliHttpError(400, 'No available channel for model').httpStatus, 502)
+  assert.equal(classifyCroliHttpError(422, 'upstream service temporarily unavailable').httpStatus, 503)
+  assert.equal(classifyCroliHttpError(400, 'upstream request timed out').httpStatus, 504)
+})
+
+test('Croli: balance() 404 → bootstrap 自动开户重查 & checkin() 每日签到 (+100) + 首聊任务 (+200) 状态机', async () => {
+  const jwt = makeJwt({ sub: 'user_ops_01', exp: Math.floor(Date.now() / 1000) + 7200 })
+  const cred = parseCroliCredential({ access_token: jwt, refresh_token: 'rt_ops' })
+
+  // 1. balance(): 首次 404 → 自动 POST /account/bootstrap → 第二次 200 成功
+  let balanceCalls = 0
+  let bootstrapCalls = 0
+  const bal = await withMockFetch(
+    async (url, init) => {
+      if (url.endsWith('/credits/v1/account/balance')) {
+        balanceCalls += 1
+        if (balanceCalls === 1) return new Response('{"error":"not_found"}', { status: 404 })
+        return new Response(
+          JSON.stringify({
+            balance: 400,
+            trial: {
+              active: true,
+              dailyLimitCredits: 300,
+              usedCredits: 50,
+              remainingCredits: 250,
+              nextResetAt: '2026-12-11T00:00:00Z',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.endsWith('/credits/v1/account/bootstrap') && init?.method === 'POST') {
+        bootstrapCalls += 1
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response('unexpected', { status: 500 })
+    },
+    () => croliProvider.balance!(cred, new AbortController().signal),
+  )
+
+  assert.equal(bootstrapCalls, 1, '遇到 404 必须自动调用一次 bootstrap')
+  assert.equal(balanceCalls, 2, 'bootstrap 后必须重查 balance')
+  assert.equal(bal.total, 650) // 400 balance + 250 trial.remainingCredits
+  assert.equal(bal.expiring, 250)
+  assert.equal(bal.packages.length, 2)
+
+  // 2. checkin(): 签到 (+100) → 上报 agent_turn_completed → 刷新变 claimable → claim (+200) = +300
+  let firstChatReported = false
+  let firstChatClaimed = false
+  let checkedIn = false
+  const opsTrace: string[] = []
+
+  const opsFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    const path = new URL(url).pathname
+    opsTrace.push(`${init?.method ?? 'GET'} ${path}`)
+
+    if (path === '/credits/v1/ops/home') {
+      return new Response(
+        JSON.stringify({
+          data: {
+            enabled: true,
+            programs: [
+              {
+                status: 'active',
+                tasks: [
+                  {
+                    id: 'task_checkin_1',
+                    key: 'daily-checkin',
+                    status: checkedIn ? 'claimed' : 'available',
+                  },
+                  {
+                    id: 'task_first_chat_2',
+                    key: 'daily-first-chat',
+                    periodKey: '2026-12-10',
+                    status: firstChatClaimed ? 'claimed' : (firstChatReported ? 'claimable' : 'available'),
+                    milestones: [
+                      { index: 0, status: firstChatClaimed ? 'claimed' : (firstChatReported ? 'claimable' : 'pending') },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+    if (path === '/credits/v1/ops/checkin') {
+      checkedIn = true
+      return new Response(JSON.stringify({ data: { creditsAwarded: 100 } }), { status: 200 })
+    }
+
+    if (path === '/credits/v1/ops/events') {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      assert.equal(payload['eventKey'], 'agent_turn_completed')
+      firstChatReported = true
+      return new Response(JSON.stringify({ data: { accepted: true } }), { status: 200 })
+    }
+
+    if (path === '/credits/v1/ops/tasks/task_first_chat_2/claim') {
+      firstChatClaimed = true
+      return new Response(JSON.stringify({ data: { creditsAwarded: 200 } }), { status: 200 })
+    }
+
+    return new Response('unexpected', { status: 500 })
+  }) as typeof fetch
+
+  const ck1 = await withMockFetch(opsFetch, () => croliProvider.checkin!(cred, new AbortController().signal))
+  assert.equal(ck1.alreadyDone, false)
+  assert.equal(ck1.gained, 300, '每日签到 +100 与每日首聊 +200 合计应为 +300 积分')
+  assert.deepEqual(opsTrace, [
+    'GET /credits/v1/ops/home',
+    'POST /credits/v1/ops/checkin',
+    'POST /credits/v1/ops/events',
+    'GET /credits/v1/ops/home',
+    'POST /credits/v1/ops/tasks/task_first_chat_2/claim',
+  ])
+
+  // 幂等二次运行：均已完成时返回 alreadyDone=true, gained=0
+  const ck2 = await withMockFetch(opsFetch, () => croliProvider.checkin!(cred, new AbortController().signal))
+  assert.equal(ck2.alreadyDone, true)
+  assert.equal(ck2.gained, 0)
+})
+
+test('DoubaoWork: STREAM_ERROR 帧精准映射为对应 ProviderError，父块 10040 子块仍归入 reasoning_content', async () => {
+  const cred = parseDoubaoWorkCredential('sessionid=s_err')
+
+  // 1. STREAM_ERROR (710022004 风控)
+  await assert.rejects(
+    () =>
+      withMockFetch(
+        async () =>
+          new Response(
+            makeSseStream(['event: STREAM_ERROR\ndata: {"error_code":710022004,"error_msg":"captcha required"}\n\n']),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          ),
+        () =>
+          doubaoworkProvider.chat(cred, {
+            model: 'deepseek-v4.1-flash',
+            body: { messages: [{ role: 'user', content: 'hi' }], stream: true },
+            signal: new AbortController().signal,
+          }),
+      ),
+    (err: unknown) =>
+      err instanceof DoubaoWorkProviderError
+      && err.category === 'risk'
+      && err.httpStatus === 403
+      && err.retryable === true,
+  )
+
+  // 2. 父块为 10040，子块即使标 10000 但 parent_id 指向 10040，也归入 reasoning_content
+  const res = await withMockFetch(
+    async () =>
+      new Response(
+        makeSseStream([
+          'event: STREAM_CHUNK\ndata: {"message_id":"m2","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"p_think","block_type":10040,"content":{}},{"block_id":"c_think","block_type":10000,"parent_id":"p_think","content":{"text_block":{"text":"子思考片段"}}}]}}]}\n\n',
+          'event: STREAM_CHUNK\ndata: {"message_id":"m2","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"b_ans","block_type":10000,"content":{"text_block":{"text":"最终答案"}}}]}}]}\n\n',
+          'event: SSE_REPLY_END\ndata: {"end_type":3}\n\n',
+        ]),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      ),
+    () =>
+      doubaoworkProvider.chat(cred, {
+        model: 'deepseek-v4.1-flash',
+        body: { messages: [{ role: 'user', content: 'hi' }], stream: true },
+        signal: new AbortController().signal,
+      }),
+  )
+  const raw = await readStreamText(res)
+  assert.ok(raw.includes('"reasoning_content":"子思考片段"'))
+  assert.ok(raw.includes('"content":"最终答案"'))
+})
+
+test('Croli: PKCS#8 PEM/base64 私钥导入与 node:crypto 逐字节对拍 deviceId，及 listModels 端到端验签过滤', async () => {
+  resetCroliRuntimeCaches()
+  const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const pkcs8Pem = pair.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString()
+  const pkcs8B64 = pair.privateKey.export({ format: 'der', type: 'pkcs8' }).toString('base64')
+  const pubJwk = pair.publicKey.export({ format: 'jwk' }) as { x: string; y: string }
+  const expectedPoint = new Uint8Array([
+    0x04,
+    ...base64UrlToBytes(pubJwk.x),
+    ...base64UrlToBytes(pubJwk.y),
+  ])
+  const expectedDeviceId = createHash('sha256').update(expectedPoint).digest('hex')
+
+  const fromPem = await importCroliDeviceIdentity(pkcs8Pem, 'pkcs8-seed')
+  const fromB64 = await importCroliDeviceIdentity(pkcs8B64, 'pkcs8-seed')
+  assert.equal(fromPem.deviceId, expectedDeviceId, 'PKCS#8 PEM 导入的 deviceId 必须与原生对拍一致')
+  assert.equal(fromB64.deviceId, expectedDeviceId, 'PKCS#8 base64 导入的 deviceId 必须与原生对拍一致')
+
+  // 端到端 listModels：验证 GET https://ds.croli.net/v1/models 携带 4 个签名头 + Croli/0.0.22 UA + 过滤 seedream
+  const cred = parseCroliCredential({
+    gatewayKey: 'csk_models_test_999999',
+    deviceKey: pkcs8B64,
+    deviceRegistered: true,
+  })
+  let capturedHeaders: Record<string, string> = {}
+  const models = await withMockFetch(
+    async (url, init) => {
+      assert.equal(url, 'https://ds.croli.net/v1/models')
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'bytedance-seed/seedream-5-5', supported_endpoint_types: ['image'] },
+            { id: 'claude-opus-5.5', supported_endpoint_types: ['openai'] },
+            { id: 'gpt-6.1-sol', supported_endpoint_types: ['openai'] },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    },
+    () => croliProvider.listModels(cred, new AbortController().signal),
+  )
+
+  assert.equal(capturedHeaders['Authorization'], 'Bearer csk_models_test_999999')
+  assert.equal(capturedHeaders['x-croli-device-id'], expectedDeviceId)
+  assert.ok(capturedHeaders['x-croli-timestamp'])
+  assert.ok(capturedHeaders['x-croli-nonce'])
+  assert.ok(capturedHeaders['x-croli-signature'])
+  assert.ok((capturedHeaders['User-Agent'] ?? '').includes('Croli/0.0.22'))
+  assert.deepEqual(
+    models.map((m) => m.id),
+    ['gpt-6.1-sol', 'claude-opus-5.5'],
+  )
+})

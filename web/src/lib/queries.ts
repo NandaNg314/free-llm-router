@@ -134,8 +134,8 @@ export function useLogs(options?: { refetchInterval?: number | false }) {
     queryKey: ['logs'],
     queryFn: async () => {
       const all: LogEntry[] = []
-      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=200`)).logs)
-      return all.sort((x, y) => y.time - x.time).slice(0, 300)
+      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=500`)).logs)
+      return all.sort((x, y) => y.time - x.time).slice(0, 600)
     },
     refetchInterval: options?.refetchInterval ?? false,
   })

@@ -82,6 +82,17 @@ import {
   writeSession,
   deleteCredential,
   deleteLoginSession,
+  insertRequestLog,
+  queryRequestLogs,
+  clearRequestLogs,
+  recordCreditSnapshot,
+  summarizeCreditDeltas,
+  queryModelCreditRates,
+  type RequestLogFilter,
+  type RequestLogJson,
+  type RequestLogQueryResult,
+  type CreditDeltaSummary,
+  type ModelCreditRate,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
 import { cstDay } from '../upstream/travel.js'
@@ -2001,6 +2012,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     state.samples = appendBalanceSample(state.samples, now, credits)
 
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    // 记录 SQLite 积分快照账本，支撑按日/任意区间精确扣分与签到增分统计
+    try {
+      recordCreditSnapshot(this.ctx.storage.sql, {
+        realm: state.realm,
+        uid: state.uid,
+        provider: state.provider,
+        credits,
+        expiring: state.creditsExpiring,
+        at: now,
+      })
+    } catch {}
 
     await this.enforceBurnRate(state, now)
     return true
@@ -2286,6 +2308,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     const cleanReason = reason.trim() || '凭据已过期，请重新登录'
     state.needsRelogin = true
     state.reloginReason = cleanReason
+    state.lastAuthError = cleanReason.slice(0, 500)
+    state.lastAuthErrorAt = now
     if (opts?.nonRenewable === true) state.nonRenewable = true
     if (opts?.refreshRevoked === true) state.refreshRevoked = true
     if (!state.disabled) {
@@ -2307,6 +2331,7 @@ export class AccountPoolDO extends DurableObject<Env> {
       state.reloginReason === undefined &&
       state.nonRenewable !== true &&
       state.refreshRevoked !== true &&
+      state.lastAuthError === undefined &&
       state.authFailStreak === 0
     ) {
       return false
@@ -2316,6 +2341,8 @@ export class AccountPoolDO extends DurableObject<Env> {
     delete state.reloginReason
     delete state.nonRenewable
     delete state.refreshRevoked
+    delete state.lastAuthError
+    delete state.lastAuthErrorAt
     state.authFailStreak = 0
     if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
       state.reason = ''
@@ -2401,6 +2428,8 @@ export class AccountPoolDO extends DurableObject<Env> {
         delete state.reloginReason
         delete state.nonRenewable
         delete state.refreshRevoked
+        delete state.lastAuthError
+        delete state.lastAuthErrorAt
         state.authFailStreak = 0
         if (!state.disabled && (state.reason === prevReloginReason || state.reason.includes('重新登录'))) {
           state.reason = ''
@@ -2753,30 +2782,58 @@ export class AccountPoolDO extends DurableObject<Env> {
     return migrated
   }
 
-  // ─────────────────────── 请求日志（环形缓冲） ───────────────────────
+  // ─────────────────────── 请求日志（SQLite 原生索引表，单行写入，保留万条） ───────────────────────
 
   /**
-   * 追加一条请求日志。
-   *
-   * ⚠️ 与用量分开存：日志条目更大（含 UA、IP 等），且只用于排查，
-   * 不应挤占用量统计的空间。上限更小（200 条）。
+   * 追加一条请求日志至 SQLite `request_logs` 索引表（替代原 `log:ring` 整块 JSON 覆写，容量 200 → 10,000）。
    */
   async appendLog(entry: Record<string, unknown>): Promise<void> {
-    const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
-    ring.push(entry)
-    // 只保留最近 200 条（按插入顺序，日志天然有序）
-    await this.ctx.storage.put('log:ring', ring.slice(-200))
+    insertRequestLog(this.ctx.storage.sql, this.realm, entry)
   }
 
-  /** 读日志（最新的在前）。 */
+  /** 读最近请求日志（最新的在前，保持既有调用方兼容）。 */
   async readLogs(limit = 100): Promise<Array<Record<string, unknown>>> {
-    const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
-    return ring.slice(-Math.max(1, Math.min(limit, 200))).reverse()
+    const res = queryRequestLogs(this.ctx.storage.sql, this.realm, {
+      limit: Math.max(1, Math.min(limit, 500)),
+    })
+    if (res.items.length > 0) return res.items
+    // 兼容升级过渡：新表尚空时惰性回读旧 `log:ring`
+    const legacy = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
+    return legacy.slice(-Math.max(1, Math.min(limit, 200))).reverse()
   }
 
-  /** 清空日志。 */
+  /** 多维条件筛选与分页查询 SQLite `request_logs`（按模型、账号、状态、关键词、时间窗口）。 */
+  async queryLogs(filter?: RequestLogFilter): Promise<RequestLogQueryResult> {
+    const res = queryRequestLogs(this.ctx.storage.sql, this.realm, filter)
+    if (res.total > 0) return res
+    // 无筛选条件且新表尚空时兼容旧 `log:ring`
+    const hasFilter =
+      filter !== undefined &&
+      Boolean(filter.model || filter.uid || filter.type || filter.status !== undefined || filter.q || filter.since || filter.until)
+    if (!hasFilter) {
+      const legacy = (await this.ctx.storage.get<Array<Record<string, RequestLogJson>>>('log:ring')) ?? []
+      if (legacy.length > 0) {
+        const lim = Math.max(1, Math.min(filter?.limit ?? 100, 500))
+        return { items: legacy.slice(-lim).reverse(), total: legacy.length }
+      }
+    }
+    return res
+  }
+
+  /** 清空本分片日志（同步清理新表与旧 `log:ring`）。 */
   async clearLogs(): Promise<void> {
+    clearRequestLogs(this.ctx.storage.sql, this.realm)
     await this.ctx.storage.put('log:ring', [])
+  }
+
+  /** 查询区间内各账号真实扣分与签到/充能增分汇总（SQLite `credit_snapshots` 账本）。 */
+  async getCreditDeltas(sinceMs: number, untilMs: number): Promise<CreditDeltaSummary> {
+    return summarizeCreditDeltas(this.ctx.storage.sql, this.realm, sinceMs, untilMs)
+  }
+
+  /** 查询区间内各模型每 100M Token 实测烧分换算（SQLite `request_logs` 聚合）。 */
+  async getModelCreditRates(sinceMs: number, untilMs: number): Promise<ModelCreditRate[]> {
+    return queryModelCreditRates(this.ctx.storage.sql, this.realm, sinceMs, untilMs)
   }
 
     /**

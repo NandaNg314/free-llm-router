@@ -15,6 +15,8 @@ const KIND_LABEL: Record<string, string> = {
   cline: '用户码登录',
   minimax: '用户码登录',
   loomy: '短信 / 微信登录',
+  doubaowork: '豆包扫码登录',
+  croli: 'OAuth 授权登录',
 }
 export const loginKindLabel = (id: string) => KIND_LABEL[id] ?? '设备码登录'
 
