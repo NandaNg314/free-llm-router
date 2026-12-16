@@ -394,14 +394,13 @@ test('⚠️ 声明 checkin=true 的供应商都必须实现 checkin 方法', ()
   assert.deepEqual(broken, [], `声明了支持签到却没实现：${broken.join('、')}`)
 })
 
-test('腾讯双变体：buddy 有签到，workbuddy（国际版）没有', () => {
+test('腾讯双变体：buddy 与 workbuddy（国际版）均支持每日签到（国际版 2026-12-16 起开放）', () => {
   const buddy = findProvider('buddy')
   const intl = findProvider('workbuddy')
   assert.notEqual(buddy, undefined)
   assert.notEqual(intl, undefined)
   assert.equal(buddy?.capabilities.checkin, true, '国内版有签到')
-  assert.equal(intl?.capabilities.checkin, false, '国际版无签到接口')
-  assert.ok((intl?.capabilities.checkinBlockedReason ?? '').length > 10, '国际版也要说明原因')
+  assert.equal(intl?.capabilities.checkin, true, '国际版签到活动 2026-12-16 起已开放')
 })
 
 test('腾讯双变体都能设备码登录（实测国际版返回 workbuddy.ai 的 authUrl）', () => {

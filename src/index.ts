@@ -3475,32 +3475,51 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         results.push({ uid: account.uid, provider: providerId, ok: false, detail: '未知供应商' })
         continue
       }
-      // 国际版没有签到接口：每日活跃积分靠「跑完一条网页端 agent 会话」，
-      // 单个账号就要 ~35 个子请求、十几秒到两分钟 —— 不能在这个请求里串行跑，
-      // 改为**入队 TaskRunner**（每账号独立 alarm 预算），结果见 `/admin/tasks/status`。
+      // 国际版：2026-12-16 起每日签到活动已开放（每日 25 积分 + 里程碑），
+      // 先领签到，再保留网页端活跃打卡（每日活跃积分）入队。
       if (isIntlWorkbuddy(account)) {
+        const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+        let checkinPart = '未签到'
+        let checkinOk = false
+        let gained: number | undefined
+        let alreadyDone = false
+        if (credential !== undefined && provider.capabilities.checkin && provider.checkin !== undefined) {
+          try {
+            const r = await provider.checkin(credential, AbortSignal.timeout(30_000))
+            checkinOk = true
+            alreadyDone = r.alreadyDone
+            gained = r.gained
+            checkinPart = r.alreadyDone ? '今日已签到' : `签到成功 +${r.gained} 积分`
+            await pool.noteCheckinDone(account.uid, Date.now()).catch(() => {})
+          } catch (error) {
+            checkinPart = `签到失败：${error instanceof Error ? error.message : String(error)}`
+          }
+        }
+        let webagentOk = false
+        let webagentPart = ''
         if (account.lastCheckinDay === cstDay(Date.now())) {
-          results.push({
-            uid: account.uid, provider: providerId, nickname: account.nickname,
-            ok: true, alreadyDone: true, detail: '今日已完成网页端活跃打卡',
-          })
-          continue
+          webagentOk = true
+          webagentPart = '今日已完成网页端活跃打卡'
+        } else {
+          try {
+            await startRun(env, {
+              uid: account.uid, nickname: account.nickname, realm: account.realm, accessToken: '', plan: 'intlDaily',
+            })
+            webagentOk = true
+            webagentPart = '已入队网页端活跃打卡（约 1–2 分钟跑完，结果见 /admin/tasks/status）'
+          } catch (error) {
+            webagentPart = `网页端活跃打卡入队失败：${error instanceof Error ? error.message : String(error)}`
+          }
         }
-        try {
-          const r = await startRun(env, {
-            uid: account.uid, nickname: account.nickname, realm: account.realm, accessToken: '', plan: 'intlDaily',
-          })
-          results.push({
-            uid: account.uid, provider: providerId, nickname: account.nickname,
-            ok: true, queued: r.queued,
-            detail: '已入队网页端活跃打卡（约 1–2 分钟跑完，结果见 /admin/tasks/status）',
-          })
-        } catch (error) {
-          results.push({
-            uid: account.uid, provider: providerId, nickname: account.nickname,
-            ok: false, detail: `入队失败：${error instanceof Error ? error.message : String(error)}`,
-          })
-        }
+        results.push({
+          uid: account.uid,
+          provider: providerId,
+          nickname: account.nickname,
+          ok: checkinOk || webagentOk,
+          alreadyDone,
+          ...(gained === undefined ? {} : { gained }),
+          detail: `${checkinPart}；${webagentPart}`,
+        })
         continue
       }
       if (!provider.capabilities.checkin || provider.checkin === undefined) {
@@ -5731,22 +5750,19 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ── 媒体、视频、混元 3D、联网检索与网页抓取（统一委托 media-router 智能选号、续期容灾与幂等记账） ──
   if (path === '/v1/images/generations' && request.method === 'POST') {
     const reqModel = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0 ? await peekOptionalModel(request) : ''
-    const candidates = isImageModelId(reqModel)
-      ? [reqModel, `workbuddy/${reqModel}`]
-      : ['hy-image-3.5', 'workbuddy/hy-image-3.5']
-    const denied = checkMediaSubkeyModel(subkeyRecord, candidates)
+    const denied = checkMediaSubkeyModel(subkeyRecord, imageModelCandidates(reqModel))
     if (denied !== undefined) return denied
     return await handleImageGenerations(request, env, ctx)
   }
 
   if (path === '/v1/images/edits' && request.method === 'POST') {
     const reqModel = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0 ? await peekOptionalModel(request) : ''
-    const candidates = isImageModelId(reqModel)
-      ? [reqModel, `workbuddy/${reqModel}`]
-      : ['hy-image-3.5', 'workbuddy/hy-image-3.5']
-    const denied = checkMediaSubkeyModel(subkeyRecord, candidates)
+    const denied = checkMediaSubkeyModel(subkeyRecord, imageModelCandidates(reqModel))
     if (denied !== undefined) return denied
-    return await handleImageEdits(request, env, ctx)
+    const modelGuard = subkeyRecord !== undefined && subkeyRecord.limits.models.length > 0
+      ? (model: string): Response | undefined => checkMediaSubkeyModel(subkeyRecord, imageModelCandidates(model))
+      : undefined
+    return await handleImageEdits(request, env, ctx, modelGuard === undefined ? undefined : { modelGuard })
   }
 
   if (path === '/v1/search' && request.method === 'POST') {
@@ -6150,6 +6166,37 @@ function isImageModelId(model: string): boolean {
   return model !== '' && /image|flux|dall-e|seedream|kolors|wanx/i.test(model)
 }
 
+function imageModelCandidates(rawModel: string): string[] {
+  const m = rawModel.trim()
+  const out = new Set<string>()
+  if (isImageModelId(m)) {
+    out.add(m)
+    const bare = /^(?:cn|global):(.+)$/i.exec(m)?.[1]?.trim()
+      ?? /^(?:buddy|workbuddy)\/(.+)$/i.exec(m)?.[1]?.trim()
+      ?? m
+    if (bare !== '') {
+      out.add(bare)
+      out.add(`workbuddy/${bare}`)
+      out.add(`buddy/${bare}`)
+      out.add(`cn:${bare}`)
+      out.add(`global:${bare}`)
+    }
+  } else {
+    for (const candidate of [
+      'hy-image-3.5',
+      'workbuddy/hy-image-3.5',
+      'global:hy-image-3.5',
+      'hunyuan-image-alpha',
+      'hunyuan-image-alpha-edit',
+      'buddy/hunyuan-image-alpha',
+      'buddy/hunyuan-image-alpha-edit',
+      'cn:hunyuan-image-alpha',
+      'cn:hunyuan-image-alpha-edit',
+    ]) out.add(candidate)
+  }
+  return [...out]
+}
+
 function isVideoModelId(model: string): boolean {
   return model !== '' && /video|kling|veo|sora|seedance|hailuo/i.test(model)
 }
@@ -6157,9 +6204,8 @@ function isVideoModelId(model: string): boolean {
 function mcpToolModelCandidates(toolName: string, argModel: string): string[] | undefined {
   switch (toolName) {
     case 'generate_image':
-      return isImageModelId(argModel)
-        ? [argModel, `workbuddy/${argModel}`]
-        : ['hy-image-3.5', 'workbuddy/hy-image-3.5']
+    case 'edit_image':
+      return imageModelCandidates(argModel)
     case 'generate_video':
       return isVideoModelId(argModel)
         ? [argModel, `workbuddy/${argModel}`]
@@ -6986,13 +7032,20 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
     }
   }
 
-  // 国际版（workbuddy.ai）每日活跃打卡：只在国际签到时点（9/21）跑，当天已成功的跳过。
+  // 国际版（workbuddy.ai）每日活跃打卡 + 签到：只在国际签到时点（9/21）跑，当天已成功的跳过。
   // 两个时点 = 一次重试机会；按北京时间日去重，无论上游按哪个时区换日都每天至多一次。
   if (intlDailyDue) {
     try {
       await fanOutIntlDailyChat(env, now)
     } catch (error) {
       console.error('[cron] 国际版活跃打卡扇出失败：', error instanceof Error ? error.message : String(error))
+    }
+    try {
+      const globalStub = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+      const globalAccounts = await globalStub.listAccounts('global', now)
+      await runScheduledProviderCheckins(env, now, globalAccounts, globalStub)
+    } catch (error) {
+      console.error('[cron] 国际版签到失败：', error instanceof Error ? error.message : String(error))
     }
   }
 }
@@ -7023,7 +7076,7 @@ export async function runScheduledProviderCheckins(
   for (const account of accounts) {
     if (account.disabled || account.needsRelogin === true) continue
     const providerId = account.provider ?? DEFAULT_PROVIDER
-    if (providerId === DEFAULT_PROVIDER || isIntlWorkbuddy(account)) continue
+    if (providerId === DEFAULT_PROVIDER) continue
 
     const provider = findProvider(providerId)
     if (provider === undefined || !provider.capabilities.checkin || provider.checkin === undefined) {

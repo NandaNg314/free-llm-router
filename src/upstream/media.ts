@@ -27,7 +27,7 @@
  */
 import type { Env } from '../env.js'
 import { callUpstream, classify, isChallengePage, UpstreamError } from './client.js'
-import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders } from './headers.js'
+import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders, desktopUserAgent } from './headers.js'
 
 /** 国际版 web 域（**固定**，不跟随 `UPSTREAM_WEB_BASE`）。 */
 export const INTl_WEB_BASE = 'https://www.workbuddy.ai'
@@ -38,6 +38,105 @@ export const CN_AGENT_TOOL_BASE = 'https://copilot.tencent.com'
 /** 媒体生成 / 检索用的模型（国际版 `/v3/config` 实测下发）。 */
 export const INTl_IMAGE_MODEL = 'hy-image-3.5'
 export const INTl_VIDEO_MODEL = 'kling-video-v3'
+
+/** 国内版图像模型（2026-10 参考实现实测：文生图 hunyuan-image-alpha，改图 hunyuan-image-alpha-edit）。 */
+export const CN_IMAGE_MODEL = 'hunyuan-image-alpha'
+export const CN_IMAGE_EDIT_MODEL = 'hunyuan-image-alpha-edit'
+
+export type ImageRealm = 'cn' | 'global'
+
+export interface ParsedImageModel {
+  realm?: ImageRealm
+  model: string
+}
+
+/**
+ * 剥离图像模型名上的 realm / provider 前缀。
+ * 支持 `cn:hunyuan-image-alpha`、`global:hy-image-3.5`、`workbuddy/hy-image-3.5`、`buddy/hunyuan-image-alpha`。
+ */
+export function parseImageModelPrefix(raw: string): ParsedImageModel {
+  const trimmed = raw.trim()
+  const colon = /^(cn|global):(.+)$/i.exec(trimmed)
+  if (colon !== null) {
+    return { realm: (colon[1] ?? '').toLowerCase() as ImageRealm, model: (colon[2] ?? '').trim() }
+  }
+  const slash = /^(buddy|workbuddy)\/(.+)$/i.exec(trimmed)
+  if (slash !== null) {
+    return {
+      realm: (slash[1] ?? '').toLowerCase() === 'buddy' ? 'cn' : 'global',
+      model: (slash[2] ?? '').trim(),
+    }
+  }
+  return { model: trimmed }
+}
+
+/** 已知模型 → 实测有路由的域；未知模型返回 undefined（由调用方按前缀/默认域决定）。 */
+export function imageModelRealm(model: string): ImageRealm | undefined {
+  const m = model.trim().toLowerCase()
+  if (m === '') return undefined
+  if (m === CN_IMAGE_MODEL || m === CN_IMAGE_EDIT_MODEL || m.startsWith('hunyuan-image')) return 'cn'
+  if (m === INTl_IMAGE_MODEL || m.startsWith('hy-image')) return 'global'
+  return undefined
+}
+
+export function defaultImageModelForRealm(realm: ImageRealm, edit: boolean): string {
+  if (realm === 'cn') return edit ? CN_IMAGE_EDIT_MODEL : CN_IMAGE_MODEL
+  return INTl_IMAGE_MODEL
+}
+
+export const IMAGE_DEFAULT_SIZE = '1024x1024'
+/** 上游图像总像素上限（参考实测 2048×2048 通过，2560×2560 被拒且不降级）。 */
+export const IMAGE_MAX_PIXELS = 4 * 1024 * 1024
+
+export type ImageSizeCheck =
+  | { ok: true; size: string }
+  | { ok: false; message: string }
+
+export function normalizeImageSize(raw?: string): ImageSizeCheck {
+  const text = (raw ?? '').trim()
+  const effective = text === '' || text.toLowerCase() === 'auto' ? IMAGE_DEFAULT_SIZE : text
+  const m = /^(\d{2,5})\s*[xX×*]\s*(\d{2,5})$/.exec(effective)
+  if (m === null) {
+    return { ok: false, message: `size 必须写成「宽x高」，例如 1024x1024、1536x1024、1024x1536（给定 ${JSON.stringify(raw ?? '')}）` }
+  }
+  const width = Number(m[1])
+  const height = Number(m[2])
+  if (width < 16 || height < 16) {
+    return { ok: false, message: `size 的宽高都必须大于 16 像素（给定 ${effective}）` }
+  }
+  if (width * height > IMAGE_MAX_PIXELS) {
+    return {
+      ok: false,
+      message: `size ${width}x${height} 超过总像素上限 ${IMAGE_MAX_PIXELS}（约 4.19MP）；2048x2048、2048x1536、2560x1440 等在上限内，2560x2560 会被上游直接拒绝`,
+    }
+  }
+  return { ok: true, size: `${width}x${height}` }
+}
+
+export type ImageCountCheck = { ok: true; n: number } | { ok: false; message: string }
+
+/** 上游一次只出一张图；n>1 静默少给比明确拒绝更糟。 */
+export function normalizeImageCount(raw: unknown): ImageCountCheck {
+  if (raw === undefined || raw === null || raw === '') return { ok: true, n: 1 }
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : Number.NaN
+  if (!Number.isFinite(n) || !Number.isInteger(n) || n < 1) {
+    return { ok: false, message: 'n 必须是大于等于 1 的整数' }
+  }
+  if (n > 1) {
+    return {
+      ok: false,
+      message: '上游一次只生成一张图，n 只支持 1；需要多张请分多次请求（每次都会真实扣减积分）',
+    }
+  }
+  return { ok: true, n }
+}
+
+export class ImageRequestError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ImageRequestError'
+  }
+}
 
 /**
  * 媒体能力是否可用（生图、视频等目前只有国际版支持）。
@@ -53,10 +152,18 @@ export function webToolCapable(realm: string): boolean {
   return realm === 'global' || realm === 'cn'
 }
 
+/** 单张生图结果（OpenAI Images 的 data 项；url 与 b64_json 至少有一个）。 */
+export interface GeneratedImageItem {
+  url: string
+  b64_json?: string
+  size?: string
+  revised_prompt?: string
+}
+
 /** 生图结果（上游 `data` 原样透传，我们只补一层错误语义）。 */
 export interface ImageGenResult {
   created: number
-  images: Array<{ url: string; size?: string }>
+  images: GeneratedImageItem[]
   /** 本次消耗的积分（上游 `usage.credit`；未知时 undefined）。 */
   credit: number | undefined
 }
@@ -89,8 +196,9 @@ export function buildCnAgentToolHeaders(uid: string, accessToken: string, enterp
   const cleanUid = uid.replace(/^buddy:|^workbuddy:/, '')
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    Accept: 'application/json',
+    Accept: 'application/json, text/plain, */*',
     Authorization: `Bearer ${accessToken}`,
+    'User-Agent': desktopUserAgent('cn'),
     'X-Requested-With': 'XMLHttpRequest',
     'X-IDE-Type': 'WorkBuddy',
     'X-IDE-Name': 'WorkBuddy',
@@ -107,6 +215,8 @@ export function buildCnAgentToolHeaders(uid: string, accessToken: string, enterp
   if (enterpriseId) {
     headers['X-Tenant-Id'] = enterpriseId
     headers['X-Enterprise-Id'] = enterpriseId
+  } else {
+    headers['X-No-Enterprise-Id'] = '1'
   }
   headers['traceparent'] = agentToolTraceparent()
   return headers
@@ -150,11 +260,15 @@ async function mediaCall<T = unknown>(
   const envelope = res.envelope as { code?: unknown; msg?: unknown; data?: unknown } | undefined
   const code = envelope?.code
   if (code !== undefined && code !== 0) {
+    // HTTP 200 也可能带非 0 业务码（6004 限流 / 14018 额度耗尽 / 14401 无路由等），
+    // 必须走统一 classify 才能拿到正确的惩罚/换号语义。
+    const c = classify(res.httpStatus, res.raw)
+    const msg = typeof envelope?.msg === 'string' && envelope.msg !== '' ? envelope.msg : c.msg
     throw new UpstreamError({
-      kind: 'unknown',
+      kind: c.kind,
       httpStatus: res.httpStatus,
-      code: typeof code === 'number' ? code : undefined,
-      message: `${path} 业务码 ${String(code)}：${typeof envelope?.msg === 'string' ? envelope.msg : ''}`,
+      code: c.code ?? (typeof code === 'number' ? code : undefined),
+      message: `${path} 业务码 ${String(code)}：${msg}`,
       detail: res.raw.slice(0, 600),
     })
   }
@@ -204,93 +318,336 @@ async function mediaCall<T = unknown>(
  * `400 {"code":14401,"msg":"Image model [] route config not found"}` ——
  * 那个 `[]` 会被误读成「没有可用的图像模型」，其实只是没传。
  */
+export interface ImageCommonOptions {
+  model?: string
+  size?: string
+  n?: number
+  quality?: string
+  responseFormat?: string
+  style?: string
+  background?: string
+  seed?: number
+  negativePrompt?: string
+  outputFormat?: string
+  outputCompression?: number
+  moderation?: string
+  extra?: Record<string, unknown>
+}
+
+export interface ImageEditInput extends ImageCommonOptions {
+  prompt: string
+  /**
+   * 输入图。支持两种：
+   * - 字符串：单张（公网 URL 或 `data:` URL）
+   * - 数组：多张（上游 `image` 字段是 **data URL 数组**）
+   *
+   * ⚠️ 我们**不下载、不转存**图片 —— 上游要能直接取到它。
+   */
+  image: string | string[]
+  mask?: string
+  inputFidelity?: string
+}
+
+type ImageCallCtx = { uid: string; accessToken: string; realm?: string; enterpriseId?: string }
+
+function buildImageBody(
+  model: string,
+  input: ImageCommonOptions & { prompt: string },
+  edit?: { image: string[]; mask?: string; inputFidelity?: string },
+): Record<string, unknown> {
+  const sizeCheck = normalizeImageSize(input.size)
+  if (!sizeCheck.ok) {
+    throw new UpstreamError({ kind: 'bad_request', httpStatus: 400, message: sizeCheck.message, detail: '' })
+  }
+  const countCheck = normalizeImageCount(input.n)
+  if (!countCheck.ok) {
+    throw new UpstreamError({ kind: 'bad_request', httpStatus: 400, message: countCheck.message, detail: '' })
+  }
+
+  const body: Record<string, unknown> = {
+    ...(input.extra ?? {}),
+    model,
+    prompt: input.prompt,
+    size: sizeCheck.size,
+  }
+  // hunyuan-* 只额外带 n，不带 response_format（官方 CLI 口径）；其余模型按需透传。
+  if (model.startsWith('hunyuan-')) {
+    body.n = 1
+  } else if (input.n !== undefined) {
+    body.n = countCheck.n
+  }
+  if (
+    input.responseFormat !== undefined
+    && input.responseFormat !== ''
+    && !model.startsWith('hunyuan-')
+  ) {
+    body.response_format = input.responseFormat
+  }
+  if (input.quality !== undefined && input.quality !== '') body.quality = input.quality
+  if (input.style !== undefined && input.style !== '') body.style = input.style
+  if (input.background !== undefined && input.background !== '') body.background = input.background
+  if (input.seed !== undefined && Number.isFinite(input.seed)) body.seed = input.seed
+  if (input.negativePrompt !== undefined && input.negativePrompt !== '') body.negative_prompt = input.negativePrompt
+  if (input.outputFormat !== undefined && input.outputFormat !== '') body.output_format = input.outputFormat
+  if (input.outputCompression !== undefined && Number.isFinite(input.outputCompression)) {
+    body.output_compression = input.outputCompression
+  }
+  if (input.moderation !== undefined && input.moderation !== '') body.moderation = input.moderation
+
+  if (edit !== undefined) {
+    // 上游 edits 的 image 必须是数组（单张字符串会被拒）。
+    body.image = edit.image
+    if (edit.mask !== undefined && edit.mask !== '') body.mask = edit.mask
+    if (edit.inputFidelity !== undefined && edit.inputFidelity !== '') body.input_fidelity = edit.inputFidelity
+  }
+  return body
+}
+
+function parseImageItems(raw: unknown): GeneratedImageItem[] {
+  const images: GeneratedImageItem[] = []
+  if (!Array.isArray(raw)) return images
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const url = typeof rec.url === 'string' ? rec.url : ''
+    const b64 = typeof rec.b64_json === 'string' ? rec.b64_json : ''
+    if (url === '' && b64 === '') continue
+    images.push({
+      url,
+      ...(b64 !== '' ? { b64_json: b64 } : {}),
+      ...(typeof rec.size === 'string' ? { size: rec.size } : {}),
+      ...(typeof rec.revised_prompt === 'string' ? { revised_prompt: rec.revised_prompt } : {}),
+    })
+  }
+  return images
+}
+
+function creditFromImageData(data: { usage?: unknown }, fallback: number | undefined): number | undefined {
+  const usage = data.usage !== null && typeof data.usage === 'object' ? (data.usage as Record<string, unknown>) : undefined
+  const c = usage?.credit
+  return typeof c === 'number' ? c : fallback
+}
+
 export async function generateImage(
-  ctx: { uid: string; accessToken: string },
+  ctx: ImageCallCtx,
   env: Env,
-  input: { prompt: string; model?: string; size?: string; n?: number },
+  input: ImageCommonOptions & { prompt: string },
 ): Promise<ImageGenResult> {
-  const model = (input.model ?? '').trim() || INTl_IMAGE_MODEL
-  const size = (input.size ?? '').trim() || '1024x1024'
-  const n = typeof input.n === 'number' && Number.isInteger(input.n) && input.n > 0
-    ? Math.min(input.n, 4) // ⚠️ 上限 4：一次多张会成倍消耗积分，且上游可能超时
-    : 1
+  const model = parseImageModelPrefix(input.model ?? '').model || INTl_IMAGE_MODEL
+  const body = buildImageBody(model, input)
 
   const { data, credit } = await mediaCall<{
     created?: unknown
     data?: unknown
     usage?: { credit?: unknown }
-  }>(ctx, env, '/v2/images/generations', { model, prompt: input.prompt, size, n })
-
-  const images: Array<{ url: string; size?: string }> = []
-  if (Array.isArray(data.data)) {
-    for (const item of data.data) {
-      if (item === null || typeof item !== 'object') continue
-      const rec = item as Record<string, unknown>
-      const url = typeof rec.url === 'string' ? rec.url : ''
-      if (url === '') continue
-      images.push({ url, ...(typeof rec.size === 'string' ? { size: rec.size } : {}) })
-    }
-  }
-
-  const usageCredit = data.usage !== null && typeof data.usage === 'object'
-    ? (data.usage as Record<string, unknown>).credit
-    : undefined
+  }>(ctx, env, '/v2/images/generations', body)
 
   return {
     created: typeof data.created === 'number' ? data.created : Math.floor(Date.now() / 1000),
-    images,
-    credit: typeof usageCredit === 'number' ? usageCredit : credit,
+    images: parseImageItems(data.data),
+    credit: creditFromImageData(data, credit),
   }
 }
 
 /** 改图（`POST /v2/images/edits`）。`image` 传公网 URL 或 `data:` URL。 */
 export async function editImage(
-  ctx: { uid: string; accessToken: string },
+  ctx: ImageCallCtx,
   env: Env,
-  input: {
-    prompt: string
-    /**
-     * 输入图。支持两种：
-     * - 字符串：单张（公网 URL 或 `data:` URL）
-     * - 数组：多张（上游 `image` 字段是 **data URL 数组**）
-     *
-     * ⚠️ 我们**不下载、不转存**图片 —— 上游要能直接取到它。
-     */
-    image: string | string[]
-    model?: string
-    size?: string
-  },
+  input: ImageEditInput,
 ): Promise<ImageGenResult> {
-  const model = (input.model ?? '').trim() || INTl_IMAGE_MODEL
+  const model = parseImageModelPrefix(input.model ?? '').model || INTl_IMAGE_MODEL
+  const images = Array.isArray(input.image) ? input.image : [input.image]
+  const body = buildImageBody(model, input, {
+    image: images,
+    mask: input.mask,
+    inputFidelity: input.inputFidelity,
+  })
+
   const { data, credit } = await mediaCall<{
     created?: unknown
     data?: unknown
     usage?: { credit?: unknown }
-  }>(ctx, env, '/v2/images/edits', {
-    model,
-    prompt: input.prompt,
-    // ⚠️ 单张时上游也接受字符串，但多张必须是数组 —— 统一传数组最省心
-    image: Array.isArray(input.image) ? input.image : [input.image],
-    ...(input.size === undefined ? {} : { size: input.size }),
-  })
+  }>(ctx, env, '/v2/images/edits', body)
 
-  const images: Array<{ url: string; size?: string }> = []
-  if (Array.isArray(data.data)) {
-    for (const item of data.data) {
-      if (item === null || typeof item !== 'object') continue
-      const rec = item as Record<string, unknown>
-      const url = typeof rec.url === 'string' ? rec.url : ''
-      if (url !== '') images.push({ url, ...(typeof rec.size === 'string' ? { size: rec.size } : {}) })
-    }
-  }
-  const usageCredit = data.usage !== null && typeof data.usage === 'object'
-    ? (data.usage as Record<string, unknown>).credit
-    : undefined
   return {
     created: typeof data.created === 'number' ? data.created : Math.floor(Date.now() / 1000),
-    images,
-    credit: typeof usageCredit === 'number' ? usageCredit : credit,
+    images: parseImageItems(data.data),
+    credit: creditFromImageData(data, credit),
   }
+}
+
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  const parts: string[] = []
+  let chunk = ''
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i] ?? 0
+    const has1 = i + 1 < bytes.length
+    const has2 = i + 2 < bytes.length
+    const b1 = has1 ? bytes[i + 1] ?? 0 : 0
+    const b2 = has2 ? bytes[i + 2] ?? 0 : 0
+    chunk += BASE64_ALPHABET.charAt(b0 >> 2)
+    chunk += BASE64_ALPHABET.charAt(((b0 & 3) << 4) | (b1 >> 4))
+    chunk += has1 ? BASE64_ALPHABET.charAt(((b1 & 15) << 2) | (b2 >> 6)) : '='
+    chunk += has2 ? BASE64_ALPHABET.charAt(b2 & 63) : '='
+    if (chunk.length >= 8192) {
+      parts.push(chunk)
+      chunk = ''
+    }
+  }
+  if (chunk !== '') parts.push(chunk)
+  return parts.join('')
+}
+
+const MULTIPART_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
+function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, from: number): number {
+  outer: for (let i = from; i <= haystack.length - needle.length; i += 1) {
+    for (let j = 0; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) continue outer
+    }
+    return i
+  }
+  return -1
+}
+
+function sniffImageMime(data: Uint8Array): string | undefined {
+  if (data.length >= 4 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'image/png'
+  if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
+  if (data.length >= 4 && data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x38) return 'image/gif'
+  if (
+    data.length >= 12
+    && data[0] === 0x52 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x46
+    && data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50
+  ) return 'image/webp'
+  if (data.length >= 2 && data[0] === 0x42 && data[1] === 0x4d) return 'image/bmp'
+  return undefined
+}
+
+function mimeFromFilename(filename: string): string | undefined {
+  const lower = filename.toLowerCase()
+  if (lower.endsWith('.png')) return 'image/png'
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg'
+  if (lower.endsWith('.gif')) return 'image/gif'
+  if (lower.endsWith('.webp')) return 'image/webp'
+  if (lower.endsWith('.bmp')) return 'image/bmp'
+  return undefined
+}
+
+function parseDispositionParam(disposition: string, key: string): string | undefined {
+  const re = new RegExp(`(?:^|;)\\s*${key}=(?:"([^"]*)"|([^;\\s]*))`, 'i')
+  const m = re.exec(disposition)
+  if (m === null) return undefined
+  return m[1] ?? m[2]
+}
+
+export interface ImageEditMultipart {
+  fields: Record<string, string>
+  images: string[]
+  mask?: string
+}
+
+/** 解析 OpenAI SDK `images.edit` 的 multipart/form-data：文件转 data URL，文本字段原样收。 */
+export function parseImageEditMultipart(body: Uint8Array, contentType: string): ImageEditMultipart {
+  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType)
+  const boundary = (boundaryMatch?.[1] ?? boundaryMatch?.[2] ?? '').trim()
+  if (boundary === '') throw new ImageRequestError('multipart/form-data 缺少 boundary')
+
+  const encoder = new TextEncoder()
+  const separator = encoder.encode(`--${boundary}`)
+  const crlfcrlf = encoder.encode('\r\n\r\n')
+  const lflf = encoder.encode('\n\n')
+  const fields: Record<string, string> = {}
+  const images: string[] = []
+  let mask: string | undefined
+
+  let cursor = 0
+  for (;;) {
+    const start = indexOfBytes(body, separator, cursor)
+    if (start < 0) break
+    let partStart = start + separator.length
+    if (body[partStart] === 13 && body[partStart + 1] === 10) partStart += 2
+    else if (body[partStart] === 10) partStart += 1
+    if (body[partStart] === 45 && body[partStart + 1] === 45) break
+    const next = indexOfBytes(body, separator, partStart)
+    if (next < 0) break
+    let partEnd = next
+    if (body[partEnd - 2] === 13 && body[partEnd - 1] === 10) partEnd -= 2
+    else if (body[partEnd - 1] === 10) partEnd -= 1
+    cursor = next
+
+    let headEnd = indexOfBytes(body, crlfcrlf, partStart)
+    let sepLen = crlfcrlf.length
+    if (headEnd < 0 || headEnd > partEnd) {
+      headEnd = indexOfBytes(body, lflf, partStart)
+      sepLen = lflf.length
+    }
+    if (headEnd < 0 || headEnd > partEnd) continue
+
+    const head = new TextDecoder().decode(body.subarray(partStart, headEnd))
+    let field = ''
+    let filename: string | undefined
+    let partType = ''
+    for (const line of head.split(/\r?\n/)) {
+      const lower = line.toLowerCase()
+      if (lower.startsWith('content-disposition:')) {
+        const disposition = line.slice('content-disposition:'.length)
+        field = parseDispositionParam(disposition, 'name') ?? ''
+        const fn = parseDispositionParam(disposition, 'filename')
+        if (fn !== undefined && fn !== '') filename = fn
+      } else if (lower.startsWith('content-type:')) {
+        partType = line.slice('content-type:'.length).trim().toLowerCase()
+      }
+    }
+    if (field === '') continue
+    const partData = body.subarray(headEnd + sepLen, partEnd)
+
+    const toDataUrl = (bytes: Uint8Array, declaredType: string, fn?: string): string => {
+      if (bytes.byteLength === 0) throw new ImageRequestError(`multipart 中的 ${field} 不能为空`)
+      if (bytes.byteLength > MULTIPART_MAX_IMAGE_BYTES) {
+        throw new ImageRequestError(`multipart 中的 ${field} 超过 ${MULTIPART_MAX_IMAGE_BYTES / 1024 / 1024}MB 上限`)
+      }
+      const magic = sniffImageMime(bytes)
+      const mime = magic
+        ?? (declaredType.startsWith('image/') ? declaredType.split(';')[0]!.trim() : undefined)
+        ?? (fn !== undefined ? mimeFromFilename(fn) : undefined)
+        ?? 'image/png'
+      return `data:${mime};base64,${bytesToBase64(bytes)}`
+    }
+
+    const isImageField = field === 'image' || field === 'image[]' || field === 'images'
+    if (isImageField) {
+      const magic = sniffImageMime(partData)
+      const textLike = filename === undefined
+        && magic === undefined
+        && (partType === '' || partType === 'text/plain')
+      if (textLike) {
+        const text = new TextDecoder().decode(partData).trim()
+        if (text === '') throw new ImageRequestError('multipart 中的 image 不能为空')
+        images.push(text)
+      } else {
+        images.push(toDataUrl(partData, partType, filename))
+      }
+      continue
+    }
+
+    if (field === 'mask') {
+      const magic = sniffImageMime(partData)
+      const textLike = filename === undefined
+        && magic === undefined
+        && (partType === '' || partType === 'text/plain')
+      mask = textLike ? new TextDecoder().decode(partData).trim() : toDataUrl(partData, partType, filename)
+      continue
+    }
+
+    if (filename === undefined && (partType === '' || partType.startsWith('text/'))) {
+      fields[field] = new TextDecoder().decode(partData).trim()
+    }
+  }
+
+  if (images.length === 0) throw new ImageRequestError('图生图需要 image 文件或图片 URL')
+  return { fields, images, ...(mask !== undefined && mask !== '' ? { mask } : {}) }
 }
 
 function siteFallbackUrl(site: unknown): string {

@@ -147,12 +147,12 @@ npm run deploy
 
 ## 媒体、混元 3D、语音与 MCP
 
-- **生图 / 改图**：`POST /v1/images/generations`、`POST /v1/images/edits`
+- **生图 / 改图**：`POST /v1/images/generations`、`POST /v1/images/edits`（支持 JSON 与 OpenAI SDK multipart；国际版 `hy-image-3.5`、国内版 `hunyuan-image-alpha` / 改图自动 `hunyuan-image-alpha-edit`；支持 `response_format=b64_json`）
 - **视频生成**：`POST /v1/videos/generations`、`GET /v1/videos/tasks`
 - **混元 3D**：`POST /v1/3d/generations`、`GET /v1/3d/tasks`、`GET /v1/3d/:jobId`（支持 `GLB` / `OBJ` / `FBX` / `STL` / `USDZ`）
 - **语音合成 / 识别**：`POST /v1/audio/speech`（TTS）、`POST /v1/audio/transcriptions`（ASR）
 - **联网检索与抓取**：`POST /v1/search`、`POST /v1/fetch`、伪模型 `wb-search` / `wb-fetch` / `wb-search-fetch`，及 Anthropic / Responses 托管网页工具自动预检索注入
-- **MCP 服务**：`/mcp` 原生暴露 7 项工具供 Agent 自动发现调用
+- **MCP 服务**：`/mcp` 原生暴露 8 项工具供 Agent 自动发现调用
 
 ---
 

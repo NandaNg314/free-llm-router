@@ -147,12 +147,12 @@ Point any OpenAI- or Anthropic-compatible client (Claude Code, OpenCode, Codex C
 
 ## Media, 3D, Audio & MCP
 
-- **Images**: `POST /v1/images/generations`, `POST /v1/images/edits`
+- **Images**: `POST /v1/images/generations`, `POST /v1/images/edits` (JSON and OpenAI SDK multipart; global `hy-image-3.5`, CN `hunyuan-image-alpha` / edit auto-maps to `hunyuan-image-alpha-edit`; supports `response_format=b64_json`)
 - **Videos**: `POST /v1/videos/generations`, `GET /v1/videos/tasks`
 - **Hunyuan 3D**: `POST /v1/3d/generations`, `GET /v1/3d/tasks`, `GET /v1/3d/:jobId` (`GLB` / `OBJ` / `FBX` / `STL` / `USDZ`)
 - **Audio**: `POST /v1/audio/speech` (TTS), `POST /v1/audio/transcriptions` (ASR)
 - **Web Search & Fetch**: `POST /v1/search`, `POST /v1/fetch`, plus pseudo-models `wb-search` / `wb-fetch` / `wb-search-fetch` and automatic Anthropic/Responses web tool injection
-- **MCP Endpoint**: `/mcp` exposing 7 built-in tools for MCP-compatible agents
+- **MCP Endpoint**: `/mcp` exposing 8 built-in tools for MCP-compatible agents
 
 ---
 
