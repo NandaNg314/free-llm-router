@@ -3040,7 +3040,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           const msg = err instanceof Error ? err.message : String(err)
           console.warn(`[login:doubaowork] 扫码轮询异常（retryable=${isRetryable}）：${msg}`)
           if (isRetryable) {
-            return json({ done: false, status: 'waiting', message: '等待扫码…' })
+            return json({ done: false, status: 'waiting', message: msg || '等待扫码…' })
           }
           await saved.pool.removeLoginSession(state).catch(() => {})
           return json({ done: false, status: 'failed', message: msg || '豆包扫码登录失败，请重新发起' })
@@ -3542,6 +3542,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const beforeExtras = snapshotCredentialExtras(credential)
       try {
         const r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+        // ⚠️ requiresManual（豆包工作只读查询 / 商汤需官网滑块）：没有代签成功，
+        // 绝不能写 lastCheckinDay 或 noteSuccess —— 否则面板谎报已签到。
+        if (r.requiresManual === true && !r.alreadyDone) {
+          results.push({
+            uid: account.uid, provider: providerId, nickname: account.nickname,
+            ok: true, skipped: true, requiresManual: true, alreadyDone: false, gained: 0, detail: r.detail,
+          })
+          continue
+        }
         results.push({
           uid: account.uid, provider: providerId, nickname: account.nickname,
           ok: true, alreadyDone: r.alreadyDone, gained: r.gained, detail: r.detail,
@@ -3586,8 +3595,8 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return json({
       realm,
       total: results.length,
-      ok: results.filter((r) => r.ok === true).length,
-      skipped: results.filter((r) => r.skipped === true).length,
+      ok: results.filter((r) => r.ok === true && r.requiresManual !== true).length,
+      skipped: results.filter((r) => r.skipped === true || r.requiresManual === true).length,
       failed: results.filter((r) => r.ok !== true && r.skipped !== true).length,
       results,
     })
@@ -7135,6 +7144,16 @@ export async function runScheduledProviderCheckins(
         if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
           await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
         }
+      }
+
+      if (result.requiresManual === true && !result.alreadyDone) {
+        // 只读状态查询 / 需人工处理：未实际领取，不记签到日（否则当天 cron 与面板都谎报已签）
+        skipped += 1
+        console.log(
+          `[cron:checkin:${providerId}] ${account.uid} 需人工处理（未记签到日）：`
+            + ` gained=${result.gained} detail=${result.detail}`,
+        )
+        continue
       }
 
       if (result.alreadyDone || result.gained >= 0) {
