@@ -886,6 +886,7 @@ export async function webFetch(
   env: Env,
   input: { url: string; prompt?: string },
 ): Promise<FetchResult> {
+  await assertSafeFetchTarget(input.url)
   let rawContent = ''
   let title = ''
   let url = input.url
@@ -934,6 +935,7 @@ export async function webFetch(
     try {
       return await directFetch(input.url)
     } catch (directError) {
+      if (directError instanceof UpstreamError && directError.kind === 'bad_request') throw directError
       const upstreamMsg = upstreamError instanceof Error ? upstreamError.message : String(upstreamError)
       const directMsg = directError instanceof Error ? directError.message : String(directError)
       const upstreamCode = upstreamError instanceof UpstreamError ? upstreamError.code : undefined
@@ -1043,6 +1045,163 @@ function decodeEntities(text: string): string {
   })
 }
 
+export type HostAddressResolver = (hostname: string) => Promise<readonly string[]>
+let hostAddressResolver: HostAddressResolver | undefined
+
+/** Node 运行时注入 DNS 解析器（Workers 无 DNS API，靠 Cloudflare 出网隔离 + 字面量检查）。 */
+export function setHostAddressResolver(resolver: HostAddressResolver | undefined): void {
+  hostAddressResolver = resolver
+}
+
+function parseIPv4(host: string): number[] | undefined {
+  const parts = host.split('.')
+  if (parts.length !== 4) return undefined
+  const nums: number[] = []
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return undefined
+    const n = Number(part)
+    if (!Number.isInteger(n) || n < 0 || n > 255) return undefined
+    nums.push(n)
+  }
+  return nums
+}
+
+function isPrivateIPv4(o: readonly number[]): boolean {
+  const a = o[0] ?? 0
+  const b = o[1] ?? 0
+  const c = o[2] ?? 0
+  if (a === 0) return true
+  if (a === 10) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true
+  if (a === 192 && b === 168) return true
+  if (a === 192 && b === 88 && c === 99) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a === 198 && b === 51 && c === 100) return true
+  if (a === 203 && b === 0 && c === 113) return true
+  if (a >= 224) return true
+  return false
+}
+
+function parseIPv6(host: string): number[] | undefined {
+  let h = host.toLowerCase()
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1)
+  const pct = h.indexOf('%')
+  if (pct >= 0) h = h.slice(0, pct)
+  if (!h.includes(':')) return undefined
+  if (h.includes('.')) {
+    const lastColon = h.lastIndexOf(':')
+    if (lastColon < 0) return undefined
+    const v4 = parseIPv4(h.slice(lastColon + 1))
+    if (v4 === undefined) return undefined
+    const hi = (((v4[0] ?? 0) << 8) | (v4[1] ?? 0)).toString(16)
+    const lo = (((v4[2] ?? 0) << 8) | (v4[3] ?? 0)).toString(16)
+    h = `${h.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+  const halves = h.split('::')
+  if (halves.length > 2) return undefined
+  const left = (halves[0] ?? '') === '' ? [] : (halves[0] ?? '').split(':')
+  const right = halves.length === 2 && (halves[1] ?? '') !== '' ? (halves[1] ?? '').split(':') : []
+  if (left.some((g) => g === '') || right.some((g) => g === '')) return undefined
+  if (halves.length === 1 && left.length !== 8) return undefined
+  if (halves.length === 2 && left.length + right.length > 7) return undefined
+  const missing = 8 - left.length - right.length
+  const groups = [...left, ...Array<string>(halves.length === 2 ? missing : 0).fill('0'), ...right]
+  if (groups.length !== 8) return undefined
+  const out: number[] = []
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined
+    out.push(Number.parseInt(g, 16))
+  }
+  return out
+}
+
+function isPrivateIPv6(groups: readonly number[]): boolean {
+  const g0 = groups[0] ?? 0
+  const g1 = groups[1] ?? 0
+  const g2 = groups[2] ?? 0
+  const g3 = groups[3] ?? 0
+  const g4 = groups[4] ?? 0
+  const g5 = groups[5] ?? 0
+  const g6 = groups[6] ?? 0
+  const g7 = groups[7] ?? 0
+  const zeroPrefix = g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0
+  if (zeroPrefix && g5 === 0) return true // :: / ::1 / IPv4-compatible
+  if (zeroPrefix && g5 === 0xffff) {
+    return isPrivateIPv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff])
+  }
+  if ((g0 & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
+  if ((g0 & 0xfe00) === 0xfc00) return true // fc00::/7 unique local
+  if ((g0 & 0xff00) === 0xff00) return true // multicast
+  if (g0 === 0x2001 && g1 === 0x0db8) return true // documentation
+  return false
+}
+
+/** 判断主机名/IP 字面量是否属于内网、回环、链路本地或云元数据地址。 */
+export function isPrivateOrReservedHost(hostname: string): boolean {
+  const raw = hostname.trim().toLowerCase()
+  const h = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw
+  const v4 = parseIPv4(h)
+  if (v4 !== undefined) return isPrivateIPv4(v4)
+  const v6 = parseIPv6(h)
+  if (v6 !== undefined) return isPrivateIPv6(v6)
+  return false
+}
+
+function isBlockedHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/\.+$/, '')
+  if (h === '') return true
+  if (h === 'localhost' || h.endsWith('.localhost')) return true
+  if (h === 'metadata' || h === 'metadata.google.internal' || h === 'instance-data') return true
+  if (h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.home.arpa') || h.endsWith('.lan')) return true
+  return false
+}
+
+function blockedFetchError(message: string): UpstreamError {
+  return new UpstreamError({ kind: 'bad_request', httpStatus: 400, message, detail: '' })
+}
+
+async function assertSafeFetchTarget(rawUrl: string): Promise<URL> {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw blockedFetchError('URL 格式不合法')
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw blockedFetchError('只允许抓取 http/https URL')
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    throw blockedFetchError('URL 不允许携带用户名或密码')
+  }
+  const hostname = parsed.hostname
+  if (isBlockedHostname(hostname) || isPrivateOrReservedHost(hostname)) {
+    throw blockedFetchError('出于安全考虑，禁止抓取内网、回环、链路本地或云元数据地址')
+  }
+  if (hostAddressResolver !== undefined) {
+    let addresses: readonly string[]
+    try {
+      addresses = await hostAddressResolver(hostname.replace(/^\[|\]$/g, ''))
+    } catch {
+      throw new UpstreamError({
+        kind: 'network',
+        httpStatus: 502,
+        message: `DNS 解析失败：${hostname}`,
+        detail: hostname,
+      })
+    }
+    for (const address of addresses) {
+      if (isPrivateOrReservedHost(address)) {
+        throw blockedFetchError('目标域名解析到内网/保留地址，已拒绝抓取')
+      }
+    }
+  }
+  return parsed
+}
+
 /**
  * 直连抓取 + HTML 转 Markdown（**反爬回退路径**）。
  *
@@ -1070,18 +1229,39 @@ export async function directFetch(url: string): Promise<FetchResult> {
    * ⇒ 收敛成 **curl / 普通 HTTP 客户端** 的形态：UA + Accept + Accept-Language 三件套。
    * 实测同机 curl 用这套是 **200**。**少即是多**：宁可不像浏览器，也不要「半像」。
    */
-  const res = await fetch(url, {
-    method: 'GET',
-    redirect: 'follow',
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-        + '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-    },
-    signal: AbortSignal.timeout(25_000),
-  })
+  let current = await assertSafeFetchTarget(url)
+  let finalUrl = current.toString()
+  let res: Response | undefined
+  const MAX_REDIRECTS = 5
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    res = await fetch(finalUrl, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+          + '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      },
+      signal: AbortSignal.timeout(25_000),
+    })
+    if (res.status !== 301 && res.status !== 302 && res.status !== 303 && res.status !== 307 && res.status !== 308) {
+      break
+    }
+    const location = res.headers.get('location')
+    if (location === null) break
+    await res.body?.cancel().catch(() => {})
+    if (hop === MAX_REDIRECTS) {
+      throw blockedFetchError('重定向次数过多（超过 5 次）')
+    }
+    const nextUrl = new URL(location, finalUrl).toString()
+    current = await assertSafeFetchTarget(nextUrl)
+    finalUrl = current.toString()
+  }
+  if (res === undefined) {
+    throw new UpstreamError({ kind: 'network', httpStatus: 502, message: '直连抓取失败', detail: url })
+  }
 
   const contentType = res.headers.get('content-type') ?? ''
   // 非 HTML：仅在 2xx 成功时把纯文本 / JSON / markdown 原样返回；非 2xx 错误页必须抛错！
@@ -1095,7 +1275,7 @@ export async function directFetch(url: string): Promise<FetchResult> {
         detail: `url=${url}`,
       })
     }
-    return { url, title: '', content: text.slice(0, 200_000) }
+    return { url: finalUrl, title: '', content: text.slice(0, 200_000) }
   }
 
   const html = (await res.text()).slice(0, 2_000_000)
@@ -1127,7 +1307,7 @@ export async function directFetch(url: string): Promise<FetchResult> {
     })
   }
 
-  const { title, markdown } = htmlToMarkdown(html, res.url || url)
+  const { title, markdown } = htmlToMarkdown(html, res.url || finalUrl)
   if (markdown === '') {
     throw new UpstreamError({
       kind: 'unknown',
@@ -1136,7 +1316,7 @@ export async function directFetch(url: string): Promise<FetchResult> {
       detail: `url=${url}`,
     })
   }
-  return { url: res.url || url, title, content: markdown.slice(0, 200_000) }
+  return { url: res.url || finalUrl, title, content: markdown.slice(0, 200_000) }
 }
 
 // ─────────────────────── 视频（可灵） ───────────────────────
