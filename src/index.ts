@@ -155,60 +155,112 @@ import {
 } from './upstream/campaign.js'
 import { listTasks } from './upstream/tasks.js'
 import { listModels } from './gateway/models.js'
+/** 进程内供应商模型目录短 TTL 缓存（避免频刷 `/v1/models` 触发国际服 `/v3/config` 429）。 */
+const PROVIDER_CATALOG_TTL_MS = 60_000
+/** 上游瞬时 429/5xx 时允许兜底返回的最长旧快照窗口（避免整组模型突然从目录消失）。 */
+const PROVIDER_CATALOG_STALE_MAX_MS = 10 * 60_000
+
+interface CachedProviderCatalog {
+  models: ProviderModel[]
+  fetchedAt: number
+}
+
+const providerCatalogCache = new Map<string, CachedProviderCatalog>()
+const providerCatalogInflight = new Map<string, Promise<ProviderModel[]>>()
+
+/** 测试辅助：清空进程内模型目录缓存与并发去重表，避免跨用例串台。 */
+export function resetProviderCatalogCacheForTest(): void {
+  providerCatalogCache.clear()
+  providerCatalogInflight.clear()
+}
+
+interface CatalogCandidate {
+  pool: DurableObjectStub<AccountPoolDO>
+  uid: string
+  healthy: boolean
+}
+
 /**
- * 为 `/v1/models` 取聚合目录（跨 realm）。
- *
- * ⚠️ 与 `gateway/server.ts` 的 `loadAggregateCatalog` **同一个目的**，
- * 但那一份是私有的、且按单个 realm 取。这里为目录接口跨 realm 汇总。
- *
- * ⚠️ 逐家串行 + 单家兜错：一家凭据过期不该让聚合目录整个消失。
+ * 统一拉取某供应商的模型目录：
+ * - 按候选账号集合（+ `buddy` 的 `UPSTREAM_CHAT_BASE`）隔离短 TTL（60s）缓存，避免不同测试夹具串台；
+ * - 并发调用通过 singleflight 合并为 1 次上游请求；
+ * - 健康账号优先，失败自动顺延尝试下一个可用账号（避免第 1 个账号撞 429 拖垮整家目录）；
+ * - 全部失败且非 `forceRefresh` 时，若存在 10 分钟内旧快照则降级返回，防止整组模型突然消失。
  */
-async function loadAggregateCatalogForModels(
-  env: Env,
-  realms: readonly string[],
-  closedProviders: ReadonlySet<string>,
-  disabledModels: ReadonlyMap<string, ReadonlySet<string>>,
-): Promise<ReturnType<typeof buildVirtualModels>> {
-  const catalogs: ProviderCatalog[] = []
-  for (const providerId of providerIds()) {
-    if (providerId === AGGREGATE_PROVIDER_ID) continue
-    const provider = findProvider(providerId)
-    if (provider === undefined || !provider.capabilities.listModels) continue
-    // 用户关闭的家不出现在目录里（与主目录同一条纪律）
-    if (closedProviders.has(providerId)) continue
-    for (const realm of realms) {
+async function fetchProviderModelsWithFallback(input: {
+  env: Env
+  providerId: string
+  candidates: readonly CatalogCandidate[]
+  forceRefresh: boolean
+}): Promise<ProviderModel[]> {
+  const { env, providerId, candidates, forceRefresh } = input
+  if (candidates.length === 0) return []
+
+  const uidKey = candidates.map((c) => c.uid).sort().join(',')
+  const baseKey = providerId === DEFAULT_PROVIDER ? `${env.UPSTREAM_CHAT_BASE ?? ''}|` : ''
+  const cacheKey = `${providerId}|${baseKey}${uidKey}`
+  const now = Date.now()
+  const cached = providerCatalogCache.get(cacheKey)
+
+  if (!forceRefresh && cached !== undefined && now - cached.fetchedAt < PROVIDER_CATALOG_TTL_MS) {
+    return cached.models
+  }
+
+  if (!forceRefresh) {
+    const inflight = providerCatalogInflight.get(cacheKey)
+    if (inflight !== undefined) return inflight
+  }
+
+  const ordered = [
+    ...candidates.filter((c) => c.healthy),
+    ...candidates.filter((c) => !c.healthy),
+  ]
+  const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
+  if (bound === undefined) {
+    throw new Error(`未知供应商「${providerId}」`)
+  }
+
+  const run = (async (): Promise<ProviderModel[]> => {
+    let lastError: unknown
+    for (const cand of ordered) {
+      const credential = (await cand.pool.getCredential(cand.uid)) as ProviderCredential | undefined
+      if (credential === undefined) continue
       try {
-        const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-        const accounts = await pool.listAccounts(realm, Date.now())
-        const account = accounts.find(
-          (a) => (a.provider ?? DEFAULT_PROVIDER) === providerId && !a.disabled && a.needsRelogin !== true,
+        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
+          bound.listModels(c, AbortSignal.timeout(20_000)),
         )
-        if (account === undefined) continue
-        const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
-        if (credential === undefined) continue
-        const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-        const models = await bound.listModels(credential, AbortSignal.timeout(20_000))
-        // ⚠️ **必须过滤用户停用的模型**（与主目录 `disabled.has(m.id)` 同一条纪律）。
-        //
-        // 实测缺陷：不过滤时聚合目录列出 **526** 条，而主目录只有 32 条 ——
-        // 差额全是用户**自己在面板里停用**的模型。把它们重新暴露出来，
-        // 等于让用户在聚合路径上又一次看到自己明确关掉的东西，
-        // 而且「停用」这件事在聚合路径上**失效**了。
-        const off = disabledModels.get(providerId)
-        const kept = off === undefined || off.size === 0
-          ? models
-          : models.filter((m) => !off.has(m.id))
-        if (kept.length > 0) catalogs.push({ provider: providerId, models: kept })
-        break // 该家已取到目录，不必再试别的 realm
+        const models = got.value
+        providerCatalogCache.set(cacheKey, { models, fetchedAt: Date.now() })
+        return models
       } catch (error) {
-        console.warn(
-          `[aggregate] ${providerId}/${realm} 目录拉取失败：`,
-          error instanceof Error ? error.message : String(error),
-        )
+        lastError = error
       }
     }
+
+    // 全部候选均失败：非强制刷新时，允许用 10 分钟内的有效旧快照兜底，避免整组模型闪断消失
+    if (!forceRefresh && cached !== undefined && Date.now() - cached.fetchedAt < PROVIDER_CATALOG_STALE_MAX_MS) {
+      console.warn(
+        `[catalog] ${providerId} 拉取失败，暂用 ${Math.round((Date.now() - cached.fetchedAt) / 1000)}s 前缓存兜底：`,
+        lastError instanceof Error ? lastError.message : String(lastError),
+      )
+      return cached.models
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(String(lastError ?? '模型目录拉取失败'))
+  })()
+
+  if (!forceRefresh) {
+    providerCatalogInflight.set(cacheKey, run)
   }
-  return buildVirtualModels(catalogs)
+  try {
+    return await run
+  } finally {
+    if (providerCatalogInflight.get(cacheKey) === run) {
+      providerCatalogInflight.delete(cacheKey)
+    }
+  }
 }
 
 import {
@@ -4198,76 +4250,33 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 账号按凭据里的 realm 分片存（如 WorkBuddy 国际版的凭据 realm 就是 global），
     // 只查 cn 会让国际版账号「看起来不存在」—— 实测踩到：
     // 面板显示「没有该供应商的账号」，而账号其实好好地存在 global 里。
-    let pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
-    // ⚠️ **逐个账号尝试，而不是取第一个**（实测缺陷，用户报「商汤账号又不行了」）。
-    //
-    // 原实现是 `accounts.find(...)` —— 拿**第一个**该供应商的账号就去拉目录。
-    // 但池里可能有多个账号（实测商汤有 2 个），**第一个恰好是坏号**
-    //（refresh_token 已失效）时，整个目录请求就失败了 —— 而另一个好号
-    // 明明能正常拉取、也正是 `chat`（走 `pick()`，会自动跳过坏号）在用的那个。
-    //
-    // 表现极具误导性：**同一个账号 chat 完全正常，模型列表却报
-    // 「登录态已过期」** —— 用户会以为整个账号废了，实际只是选号策略不一致。
-    //
-    // ⇒ 与 chat 对齐：**健康的账号优先，坏的跳过**。
-    // 只有全部账号都失败时，才回报（并带上最后一个错误供排查）。
-    const candidates: Array<{ pool: DurableObjectStub<AccountPoolDO>; uid: string }> = []
+    const candidates: CatalogCandidate[] = []
+    const now = Date.now()
     for (const realm of ['cn', 'global']) {
       const candidatePool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      const accounts = await candidatePool.listAccounts(realm, Date.now())
+      const accounts = await candidatePool.listAccounts(realm, now)
       for (const a of accounts) {
         if ((a.provider ?? DEFAULT_PROVIDER) !== providerId) continue
-        // ⚠️ 跳过明确不可用的账号：它们大概率还是失败，白打上游一次
-        //（也避免在 refresh_token 已失效时反复尝试续期 —— 那是**终态**，
-        // 重试只会浪费一次请求）。判据与 `pick()` 的健康检查保持一致。
-        if (a.disabled === true) continue
-        /**
-         * 🔴 判据必须与 `pick()` **完全一致**（2026-10-21 审查补，M5 指出）。
-         *
-         * 原注释自称「与 `pick()` 的健康检查保持一致」，但只查了三个字段，
-         * **漏了 `restrictedUntil`（上游封号）与 `degradeUntil`（连续业务失败降权）**。
-         * ⇒ 这两种号会被排到队列前面去白打上游，第一步就失败，
-         * 用户看到「模型列表又报登录态过期」，而池里明明有好号。
-         *
-         * 这正是本段注释上一段在描述的那个缺陷（「选号策略不一致」）的**另一半**：
-         * 换了「逐个尝试」解决了「第一个是坏号」，但坏号的**定义**仍然不同。
-         */
-        // ⚠️ 直接复用 `healthy()`，不再手抄一份判据（2026-10-21 审查补，重复实现专项）。
-        // 手抄的代价已经付过一次（漏了 `restrictedUntil`/`degradeUntil`）；
-        // 下次 `healthy()` 加第 6 个维度时，这里会自动跟上，不用靠人记得。
-        if (!healthy(a, Date.now())) continue
-        candidates.push({ pool: candidatePool, uid: a.uid })
+        if (a.disabled === true || a.needsRelogin === true) continue
+        candidates.push({ pool: candidatePool, uid: a.uid, healthy: healthy(a, now) })
       }
     }
     if (candidates.length === 0) {
       return json({ provider: providerId, models: [], note: '没有该供应商的可用账号，无法拉取模型目录' })
     }
-    // ⚠️ 只有国内版（buddy）需要绑定 env —— 它允许用 env 覆盖域名便于调试；
-    // 国际版恒用官方域名。
-    const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-    let models: ProviderModel[] | undefined
-    let lastError: unknown
-    for (const cand of candidates) {
-      const credential = (await cand.pool.getCredential(cand.uid)) as ProviderCredential | undefined
-      if (credential === undefined) continue
-      try {
-        // ⚠️ 走续期重试：过期令牌不该让用户看到「凭据坏了」
-        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
-          bound.listModels(c, AbortSignal.timeout(20_000)),
-        )
-        models = got.value
-        pool = cand.pool
-        break
-      } catch (error) {
-        // ⚠️ **单个账号失败不终止**：换下一个继续试。
-        // 全部失败时把**最后一个**错误如实回报（不静默、不编造）。
-        lastError = error
-      }
-    }
-    if (models === undefined) {
+    const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+    let models: ProviderModel[]
+    try {
+      models = await fetchProviderModelsWithFallback({
+        env,
+        providerId,
+        candidates,
+        forceRefresh,
+      })
+    } catch (error) {
       return jsonError(
         502,
-        lastError instanceof Error ? lastError.message : String(lastError ?? '模型目录拉取失败'),
+        error instanceof Error ? error.message : String(error ?? '模型目录拉取失败'),
         'list_models_failed',
       )
     }
@@ -5415,38 +5424,53 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // 读不到设置就按「都没关」处理 —— 目录功能不该因为偏好读取失败而整体失败
     }
 
+    const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+    const nowMs = Date.now()
+    const fetchedCatalogs: ProviderCatalog[] = []
+    const disabledModels = new Map<string, Set<string>>()
+
     for (const [providerId, list] of byProvider) {
       // ⚠️ 用户关闭的家直接跳过（不入 errors：那不是**故障**，是用户的**选择**）
       if (userDisabledProviders.has(providerId)) continue
       const provider = findProvider(providerId)
       if (provider === undefined || !provider.capabilities.listModels) continue
-      const picked = list.find((x) => !x.account.disabled && x.account.needsRelogin !== true)
-      if (picked === undefined) continue
-      // ⚠️ 用**该账号自己分片**的 stub 取凭据与停用列表
-      const pool = pools.get(picked.realm)
-      if (pool === undefined) continue
-      const credential = (await pool.getCredential(picked.account.uid)) as ProviderCredential | undefined
-      if (credential === undefined) continue
+
+      const candidates: CatalogCandidate[] = []
+      for (const x of list) {
+        if (x.account.disabled || x.account.needsRelogin === true) continue
+        const p = pools.get(x.realm)
+        if (p === undefined) continue
+        candidates.push({ pool: p, uid: x.account.uid, healthy: healthy(x.account, nowMs) })
+      }
+      if (candidates.length === 0) continue
 
       // ⚠️ 停用列表是**按供应商**存的，但存在各自 realm 的分片里。
       // 合并两边，否则「国际版关掉的模型」在国内分片里查不到、会重新冒出来。
       const disabled = new Set<string>()
       for (const p of pools.values()) {
-        for (const id of await p.getDisabledModels(providerId)) disabled.add(id)
+        try {
+          for (const id of await p.getDisabledModels(providerId)) disabled.add(id)
+        } catch {
+          // ignore
+        }
       }
+      if (disabled.size > 0) disabledModels.set(providerId, disabled)
       disabledTotal += disabled.size
 
       try {
-        const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-        // ⚠️ 走**续期重试**：过期的令牌不该让整家从目录里消失。
-        // 实测踩到：raccoon 的 access token 过期后，/v1/models 直接把它
-        // 归到 errors 里，客户端看到的是「这家没有模型」——
-        // 而它其实只需要续期一次就恢复。
-        const { value: models } = await withRefreshRetry(env, pool, providerId, credential, (c) =>
-          bound.listModels(c, AbortSignal.timeout(20_000)),
-        )
-        for (const m of models) {
-          if (disabled.has(m.id)) continue
+        // 走短 TTL 缓存 + singleflight + 健康优先逐号回退 + 失败旧快照兜底；
+        // 并直接复用本次结果构建下面的 aggregate/* 虚拟模型（消除双倍上游请求）。
+        const models = await fetchProviderModelsWithFallback({
+          env,
+          providerId,
+          candidates,
+          forceRefresh,
+        })
+        const kept = disabled.size === 0 ? models : models.filter((m) => !disabled.has(m.id))
+        if (kept.length > 0 && providerId !== AGGREGATE_PROVIDER_ID) {
+          fetchedCatalogs.push({ provider: providerId, models: kept })
+        }
+        for (const m of kept) {
           const base = m as unknown as Record<string, unknown>
           // ⚠️ **目录里一律带 `provider/` 前缀**（用户要求「加上前缀，方便区分」）。
           //
@@ -5474,32 +5498,13 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       }
     }
 
-    // ── 聚合 provider 的虚拟模型（用户要求「同步聚合模型功能」）──
+    // ── 聚合 provider 的虚拟模型（直接复用上面主循环已拉取的 fetchedCatalogs，零重复请求） ──
     //
     // ⚠️ 它**不是注册表里的 Provider**（见 `gateway/aggregate.ts` 文件头），
     // 故不会被上面那个 `byProvider` 循环列出来 —— 必须在这里显式追加，
     // 否则用户看不到 `aggregate/auto` 与各规范名。
-    //
-    // ⚠️ 单家失败只跳过它（`loadAggregateCatalogForModels` 内部逐家兜错）：
-    // 聚合目录缺席不该让**整个** `/v1/models` 失败。
-    // ⚠️ 读齐**每家的停用模型**（与主目录同源：都存在各自 realm 的分片里；供聚合目录与统一模型共用）。
-    const disabledModels = new Map<string, Set<string>>()
-    for (const providerId of providerIds()) {
-      const set = new Set<string>()
-      for (const p of pools.values()) {
-        try {
-          for (const id of await p.getDisabledModels(providerId)) set.add(id)
-        } catch {
-          // ignore
-        }
-      }
-      if (set.size > 0) disabledModels.set(providerId, set)
-    }
-
     try {
-      const virtuals = await loadAggregateCatalogForModels(
-        env, realms, userDisabledProviders, disabledModels,
-      )
+      const virtuals = buildVirtualModels(fetchedCatalogs)
       // `auto` 放最前（它是「不指定模型」的入口）
       // ⚠️ `name` **必须给**：面板「模型」页有「名称」列，
       // 缺了就是**整列空白**（实测反馈：19 个 aggregate 条目名称列全空，
