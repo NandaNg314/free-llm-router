@@ -151,12 +151,15 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
   qoder: { dfmodel: 'deepseek-v4-1-flash' },
   qodercn: { dfmodel: 'deepseek-v4-1-flash' },
 
-  // CodeArts 与 Loomy 均已对齐 `deepseek-v4.1-flash-1017` wire id，显式归并到 `deepseek-v4-1-flash`
+  // CodeArts 与 Loomy 均已对齐日期后缀 wire id（Loomy 于 2026-12-18 迁至 -1214），显式归并到 `deepseek-v4-1-flash`
   codearts: {
     'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
     'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
   },
   loomy: {
+    'deepseek-v4.1-flash-1214': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1214': 'deepseek-v4-1-flash',
+    'DeepSeek-V4.1-Flash-1214': 'deepseek-v4-1-flash',
     'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
     'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
     'DeepSeek-V4.1-Flash-1017': 'deepseek-v4-1-flash',
@@ -407,6 +410,7 @@ export const BARE_MODEL_ALIASES: ReadonlyMap<string, string> = new Map([
   ['deepseek-v4.1-flash', 'deepseek-v4-1-flash'],
   ['deepseek v4.1 flash', 'deepseek-v4-1-flash'],
   ['deepseek-v4.1-flash-1017', 'deepseek-v4-1-flash'],
+  ['deepseek-v4.1-flash-1214', 'deepseek-v4-1-flash'],
   ['glm-5.4', 'glm-5-4'],
   ['glm 5.4', 'glm-5-4'],
   ['glm-5.3-flash', 'glm-5-3-flash'],

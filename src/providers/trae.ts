@@ -1091,7 +1091,9 @@ export function traeStreamErrorMessage(code: number, message: string, model: str
           ? '（会话上下文或促销模型校验失败，请确认 session_id 有效）'
           : code === 4027
             ? '（工具 Schema 校验失败：tools[].function.parameters 根节点须为 type=object）'
-            : ''
+            : code === 4011
+              ? '（触发高频限流 4011，可自动退避换号重试）'
+              : ''
   return `trae: 模型 ${model} 返回错误 code=${code}：${message}${hint}`
 }
 
@@ -2766,7 +2768,8 @@ export const traeProvider: Provider = {
    *   （`trae-errors.ts:133` 的 `shouldRotateTraeAccount` 覆盖了 hard-plan /
    *   quota-exceeded / session-dead / not-found）。
    */
-  shouldRotate(status: number): boolean {
+  shouldRotate(status: number, bodyText?: string): boolean {
+    if (bodyText !== undefined && /\b4011\b/.test(bodyText)) return true
     return status === 429 || status === 402 || status === 401 || status === 403 || status === 400
   },
 }

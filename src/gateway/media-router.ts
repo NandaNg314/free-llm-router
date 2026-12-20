@@ -96,6 +96,7 @@ export function isAllowedMediaProxyUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl)
     if (u.protocol !== 'https:') return false
+    if (u.username !== '' || u.password !== '') return false
     const host = u.hostname.toLowerCase()
     if (host === '') return false
     return ALLOWED_MEDIA_PROXY_SUFFIXES.some((suffix) => host.endsWith(suffix))

@@ -331,7 +331,7 @@ export function getBuiltinModels(): BuiltinModelInfo[] {
     { id: 'zcode/GLM-5.3-Flash', name: 'GLM 5.3 Flash', provider: 'zcode', providerName: 'ZCode', isFree: true, isBuiltin: true },
 
     // Loomy
-    { id: 'loomy/deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
+    { id: 'loomy/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
     { id: 'loomy/MiniMax-M3', name: 'MiniMax M3', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
 
     // DoubaoWork 字节豆包工作

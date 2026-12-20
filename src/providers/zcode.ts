@@ -116,8 +116,8 @@ export const ZCODE_OAUTH_CLI_INIT_URL = `${ZCODE_ORIGIN}/api/v1/oauth/cli/init`
 export const zcodeOauthCliPollUrl = (flowId: string): string =>
   `${ZCODE_ORIGIN}/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`
 
-/** 客户端版本兜底值（升级至 4.1.2，严格三段 semver，绝不发四段 PE 版本）。 */
-export const ZCODE_APP_VERSION_FALLBACK = '4.1.2'
+/** 客户端版本兜底值（升级至 4.2.0，严格三段 semver，绝不发四段 PE 版本）。 */
+export const ZCODE_APP_VERSION_FALLBACK = '4.2.0'
 
 /** 学习自上游的错误码。 */
 export const ZCODE_CONCURRENCY_CODE = '3009'
@@ -127,7 +127,7 @@ export const ZCODE_SUSPENDED_CODE = '3012'
 /**
  * 规范化 ZCode 客户端版本号为严格三段 semver（`major.minor.patch`）。
  *
- * ⚠️ Windows 客户端 PE 文件版本号为四段（如 `4.1.2.1234`），若原样下发给上游
+ * ⚠️ Windows 客户端 PE 文件版本号为四段（如 `4.2.0.1234`），若原样下发给上游
  * 会触发跨代版本校验异常 ⇒ 强制裁为前 3 段，非法输入回退 {@link ZCODE_APP_VERSION_FALLBACK}。
  */
 export function normalizeZcodeSemver(raw?: string): string {

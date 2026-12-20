@@ -661,16 +661,18 @@ export function loomyDisplayName(rawName: string): string {
 export const LOOMY_RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
   'qwen-image-3.0-pro',
   'mimo-v2.5',
+  // 上游已于 2026-12-18 下线 1017（请求会被静默降级至 spark-x2.6），继任 wire id 为 deepseek-v4.1-flash-1214
+  'deepseek-v4.1-flash-1017',
 ])
 
 /**
  * Loomy 上游推理 wire id 对齐表（小写键 → 上游真实 wire id）。
  *
- * 将无日期后缀的 `DeepSeek-V4.1-Flash` / `deepseek-v4.1-flash` 对齐至实测在役的 `deepseek-v4.1-flash-1017`。
+ * 将无日期后缀的 `DeepSeek-V4.1-Flash` / `deepseek-v4.1-flash` 对齐至在役的 `deepseek-v4.1-flash-1214`。
  */
 export const LOOMY_WIRE_MODEL_ALIASES: Readonly<Record<string, string>> = {
-  'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1017',
-  'deepseek-v4-1-flash': 'deepseek-v4.1-flash-1017',
+  'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1214',
+  'deepseek-v4-1-flash': 'deepseek-v4.1-flash-1214',
 }
 
 /** 将请求模型名归一化为 Loomy 上游实际接受的 wire id。 */

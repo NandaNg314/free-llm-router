@@ -550,10 +550,10 @@ test('raccoon：请求体归一化、X-RACCOON-Title 编码、max_tokens 夹紧�
 
 // ─────────────────── 2. ZCode 升级验证 ───────────────────
 
-test('zcode：默认版本 4.1.2 严格三段 semver、4.0 身份块含 Interactive views、GLM-5.4 映射与 SSRF 防护', async () => {
-  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.1.2')
-  assert.equal(normalizeZcodeSemver('4.1.2.9876'), '4.1.2', '四段 PE 版本必须截断为三段 semver')
-  assert.equal(resolveZcodeAppVersion('3.14.3'), '4.1.2', '旧版凭据必须升至 max(凭据版本, 4.1.2)')
+test('zcode：默认版本 4.2.0 严格三段 semver、4.0 身份块含 Interactive views、GLM-5.4 映射与 SSRF 防护', async () => {
+  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.2.0')
+  assert.equal(normalizeZcodeSemver('4.2.0.9876'), '4.2.0', '四段 PE 版本必须截断为三段 semver')
+  assert.equal(resolveZcodeAppVersion('3.14.3'), '4.2.0', '旧版凭据必须升至 max(凭据版本, 4.2.0)')
   assert.equal(resolveZcodeAppVersion('4.3.0.12'), '4.3.0')
 
   // Desktop Context 含 Interactive views
@@ -576,7 +576,7 @@ test('zcode：默认版本 4.1.2 严格三段 semver、4.0 身份块含 Interact
   const cred = zcodeProvider.parseCredential({ zcode_jwt: jwt, app_version: '3.17.1.99', device_mid: 'mid-1' })
   assert.equal(cred.extras['appVersion'], '3.17.1')
   const hdrs = buildZcodeHeaders(cred)
-  assert.equal(hdrs['X-ZCode-App-Version'], '4.1.2')
+  assert.equal(hdrs['X-ZCode-App-Version'], '4.2.0')
 
   const infer = buildZcodeInferPayload(cred, 'GLM-5.3', {
     messages: [{ role: 'user', content: 'hi' }],
@@ -621,7 +621,7 @@ test('zcode：默认版本 4.1.2 严格三段 semver、4.0 身份块含 Interact
     })
   }) as unknown as typeof fetch, async () => {
     const models = await zcodeProvider.listModels(cred, new AbortController().signal)
-    assert.ok(fetchedUrls[0]?.includes('app_version=4.1.2'))
+    assert.ok(fetchedUrls[0]?.includes('app_version=4.2.0'))
     assert.ok(fetchedUrls.includes('https://cdn.z.ai/v4/builtin.json'))
     assert.equal(models[0]?.id, 'GLM-5.4')
     assert.equal(models[0]?.contextWindow, 512_000)
@@ -1095,16 +1095,18 @@ test('opencode：端点更新为 /inference、UA 升级为 opencode/latest/2.1.1
   assert.ok(!ids.includes('nemotron-3-ultra-free'))
 })
 
-test('loomy：对齐 deepseek-v4.1-flash-1017 wire id 并过滤已下线模型', () => {
-  assert.equal(resolveLoomyWireModel('DeepSeek-V4.1-Flash'), 'deepseek-v4.1-flash-1017')
-  assert.equal(resolveLoomyWireModel('deepseek-v4.1-flash'), 'deepseek-v4.1-flash-1017')
+test('loomy：对齐 deepseek-v4.1-flash-1214 wire id 并过滤已下线模型（含 1017）', () => {
+  assert.equal(resolveLoomyWireModel('DeepSeek-V4.1-Flash'), 'deepseek-v4.1-flash-1214')
+  assert.equal(resolveLoomyWireModel('deepseek-v4.1-flash'), 'deepseek-v4.1-flash-1214')
   const body = JSON.parse(prepareLoomyBody({ messages: [{ role: 'user', content: 'hi' }] }, 'DeepSeek-V4.1-Flash')) as { model: string }
-  assert.equal(body.model, 'deepseek-v4.1-flash-1017')
+  assert.equal(body.model, 'deepseek-v4.1-flash-1214')
 
   assert.ok(LOOMY_RETIRED_MODEL_IDS.has('qwen-image-3.0-pro'))
   assert.ok(LOOMY_RETIRED_MODEL_IDS.has('mimo-v2.5'))
+  assert.ok(LOOMY_RETIRED_MODEL_IDS.has('deepseek-v4.1-flash-1017'))
   assert.equal(isLoomyChatModel({ id: 'qwen-image-3.0-pro', type: 'chat' }), false)
   assert.equal(isLoomyChatModel({ id: 'mimo-v2.5', type: 'chat' }), false)
+  assert.equal(isLoomyChatModel({ id: 'deepseek-v4.1-flash-1017', type: 'chat' }), false)
 
   const models = parseLoomyModels({
     data: [
@@ -1113,7 +1115,7 @@ test('loomy：对齐 deepseek-v4.1-flash-1017 wire id 并过滤已下线模型',
       { id: 'DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash (x1.0)', type: 'chat', context_length: 131072 },
     ],
   })
-  assert.deepEqual(models.map((m) => m.id), ['deepseek-v4.1-flash-1017'])
+  assert.deepEqual(models.map((m) => m.id), ['deepseek-v4.1-flash-1214'])
   assert.equal(models[0]?.priceFactor, 1)
 
   // Raccoon 目录同时透出标准数值 priceFactor（含 0 = 免费），供前端「资费」列直接展示倍率
@@ -1146,7 +1148,7 @@ test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型�
   // DeepSeek V4.1 Flash 全渠道归并
   for (const [provider, id, name] of [
     ['codearts', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1017'],
-    ['loomy', 'deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash'],
+    ['loomy', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash'],
     ['raccoon', 'sn-deepseek-v4-1-flash-1017', 'DeepSeek V4.1 Flash'],
     ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash'],
     ['qodercn', 'dfmodel', 'DeepSeek-Flash'],
@@ -1370,8 +1372,7 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
       return jsonResponse({ data: { creditsAwarded: 100 } })
     }
     if (url.includes('/credits/v1/ops/events')) {
-      croliEventReported = true
-      return jsonResponse({ data: { ok: true } })
+      throw new Error('v2.2.0 防风控：签到流程严禁伪造上报 ops/events')
     }
     if (url.includes('/credits/v1/ops/tasks/t-chat/claim')) {
       return jsonResponse({ data: { creditsAwarded: 200 } })
@@ -1399,5 +1400,6 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
   ])
   assert.ok(hitUrls.some((u) => u.includes('/api/web/office/v3/setting_info')))
   assert.ok(hitUrls.some((u) => u.includes('/credits/v1/ops/checkin')))
-  assert.ok(hitUrls.some((u) => u.includes('/credits/v1/ops/tasks/t-chat/claim')))
+  assert.ok(!hitUrls.some((u) => u.includes('/credits/v1/ops/events')), 'v2.2.0 防风控：签到流程严禁伪造 ops/events')
+  assert.ok(!hitUrls.some((u) => u.includes('/credits/v1/ops/tasks/t-chat/claim')), '未达标（available）首聊任务不得伪造领取')
 })

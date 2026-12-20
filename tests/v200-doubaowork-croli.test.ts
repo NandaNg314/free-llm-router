@@ -1320,10 +1320,7 @@ test('Croli: balance() 404 → bootstrap 自动开户重查 & checkin() 每日�
     }
 
     if (path === '/credits/v1/ops/events') {
-      const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-      assert.equal(payload['eventKey'], 'agent_turn_completed')
-      firstChatReported = true
-      return new Response(JSON.stringify({ data: { accepted: true } }), { status: 200 })
+      throw new Error('v2.2.0 防风控：Croli 签到流程严禁伪造上报 ops/events')
     }
 
     if (path === '/credits/v1/ops/tasks/task_first_chat_2/claim') {
@@ -1334,13 +1331,22 @@ test('Croli: balance() 404 → bootstrap 自动开户重查 & checkin() 每日�
     return new Response('unexpected', { status: 500 })
   }) as typeof fetch
 
+  // 场景 1：当日尚未真实对话（daily-first-chat 为 available）→ 只做每日签到 +100，严禁伪造 ops/events
   const ck1 = await withMockFetch(opsFetch, () => croliProvider.checkin!(cred, new AbortController().signal))
   assert.equal(ck1.alreadyDone, false)
-  assert.equal(ck1.gained, 300, '每日签到 +100 与每日首聊 +200 合计应为 +300 积分')
+  assert.equal(ck1.gained, 100, '未进行真实对话时仅执行每日签到 +100，严禁伪造首聊事件')
   assert.deepEqual(opsTrace, [
     'GET /credits/v1/ops/home',
     'POST /credits/v1/ops/checkin',
-    'POST /credits/v1/ops/events',
+  ])
+
+  // 场景 2：当日已真实对话（daily-first-chat 为 claimable）→ 直接领取 +200
+  firstChatReported = true
+  opsTrace.length = 0
+  const ckClaim = await withMockFetch(opsFetch, () => croliProvider.checkin!(cred, new AbortController().signal))
+  assert.equal(ckClaim.alreadyDone, false)
+  assert.equal(ckClaim.gained, 200, 'daily-first-chat 为 claimable 时应直接领取 +200')
+  assert.deepEqual(opsTrace, [
     'GET /credits/v1/ops/home',
     'POST /credits/v1/ops/tasks/task_first_chat_2/claim',
   ])

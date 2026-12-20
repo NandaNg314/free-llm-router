@@ -1,19 +1,18 @@
 // ⚠️ 自动生成，勿手改：npm run build:web（scripts/embed-web.mjs）
-import f0 from './assets/CommandPalette-K7_ivcSe.js.txt'
-import f1 from './assets/ConfigPage-B2tLGl0J.js.txt'
-import f2 from './assets/MediaPage-Di3rsGeZ.js.txt'
-import f3 from './assets/ModelsPage-DCr31IFm.js.txt'
-import f4 from './assets/PlaygroundPage-CZdg-Zes.js.txt'
-import f5 from './assets/TasksPage-Cvaq8yyH.js.txt'
-import f6 from './assets/UsagePage-B25njTg6.js.txt'
-import f7 from './assets/gauge-Dwdo7M0t.js.txt'
-import f8 from './assets/index-BOiXI7jU.js.txt'
-import f9 from './assets/index-q6M13g0p.css.txt'
-import f10 from './assets/misc-_93Uy3eP.js.txt'
-import f11 from './assets/models-6X8cch9X.js.txt'
-import f12 from './assets/square-CLXRijy3.js.txt'
-import f13 from './index.html'
-import f14 from './theme-init.js.txt'
+import f0 from './assets/CommandPalette-BDpKDVpN.js.txt'
+import f1 from './assets/ConfigPage-DVBq_Ac4.js.txt'
+import f2 from './assets/MediaPage-aw_XZX7D.js.txt'
+import f3 from './assets/ModelsPage-xdJviSFc.js.txt'
+import f4 from './assets/PlaygroundPage-DgTZMF7E.js.txt'
+import f5 from './assets/TasksPage-CIN6LLSw.js.txt'
+import f6 from './assets/UsagePage-BS7swq0b.js.txt'
+import f7 from './assets/gauge-D8zkSvG0.js.txt'
+import f8 from './assets/index-CNjJbHCh.css.txt'
+import f9 from './assets/index-oUqaaXaN.js.txt'
+import f10 from './assets/models-Cg3U6mQk.js.txt'
+import f11 from './assets/square-o2KhopsW.js.txt'
+import f12 from './index.html'
+import f13 from './theme-init.js.txt'
 
 export interface WebAsset {
   body: string
@@ -23,19 +22,18 @@ export interface WebAsset {
 }
 
 export const WEB_ASSETS: Record<string, WebAsset> = {
-  "/panel/assets/CommandPalette-K7_ivcSe.js": { body: f0, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/ConfigPage-B2tLGl0J.js": { body: f1, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/MediaPage-Di3rsGeZ.js": { body: f2, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/ModelsPage-DCr31IFm.js": { body: f3, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/PlaygroundPage-CZdg-Zes.js": { body: f4, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/TasksPage-Cvaq8yyH.js": { body: f5, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/UsagePage-B25njTg6.js": { body: f6, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/gauge-Dwdo7M0t.js": { body: f7, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/index-BOiXI7jU.js": { body: f8, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/index-q6M13g0p.css": { body: f9, type: "text/css; charset=utf-8", immutable: true },
-  "/panel/assets/misc-_93Uy3eP.js": { body: f10, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/models-6X8cch9X.js": { body: f11, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/assets/square-CLXRijy3.js": { body: f12, type: "application/javascript; charset=utf-8", immutable: true },
-  "/panel/": { body: f13, type: "text/html; charset=utf-8", immutable: false },
-  "/panel/theme-init.js": { body: f14, type: "application/javascript; charset=utf-8", immutable: false },
+  "/panel/assets/CommandPalette-BDpKDVpN.js": { body: f0, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/ConfigPage-DVBq_Ac4.js": { body: f1, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/MediaPage-aw_XZX7D.js": { body: f2, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/ModelsPage-xdJviSFc.js": { body: f3, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/PlaygroundPage-DgTZMF7E.js": { body: f4, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/TasksPage-CIN6LLSw.js": { body: f5, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/UsagePage-BS7swq0b.js": { body: f6, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/gauge-D8zkSvG0.js": { body: f7, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/index-CNjJbHCh.css": { body: f8, type: "text/css; charset=utf-8", immutable: true },
+  "/panel/assets/index-oUqaaXaN.js": { body: f9, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/models-Cg3U6mQk.js": { body: f10, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/assets/square-o2KhopsW.js": { body: f11, type: "application/javascript; charset=utf-8", immutable: true },
+  "/panel/": { body: f12, type: "text/html; charset=utf-8", immutable: false },
+  "/panel/theme-init.js": { body: f13, type: "application/javascript; charset=utf-8", immutable: false },
 }

@@ -189,6 +189,60 @@ export function isRaccoonRiskRestrictedError(status: number, text: string): bool
   return false
 }
 
+/** 识别商汤内容审核敏感词业务码（与状态码无关，属请求级拒绝，不换号不罚号）。 */
+export function isRaccoonContentBlockedError(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  for (const sig of [
+    'common_sensitive_words',
+    'sensitive_words_error',
+    'content has sensitive words',
+    'new_sensitive',
+    '100041',
+  ]) {
+    if (lower.includes(sig)) return true
+  }
+  if (lower.includes('1026')) {
+    for (const word of ['sensitive', 'audit', '审核', '敏感', '内容']) {
+      if (lower.includes(word)) return true
+    }
+  }
+  return false
+}
+
+/** 识别商汤余额/积分不足业务码（`14018` / `1000007`）。 */
+export function isRaccoonQuotaError(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  if (
+    lower.includes('14018')
+    || lower.includes('1000007')
+    || lower.includes('credits exhausted')
+    || lower.includes('point_exhausted')
+  ) {
+    return true
+  }
+  if (lower.includes('insufficient')) {
+    for (const word of ['point', 'credit', 'balance', 'quota', '余额', '积分', '额度']) {
+      if (lower.includes(word)) return true
+    }
+  }
+  return false
+}
+
+/** 识别商汤登录态失效业务码（`200009` / `authorization_verify_error` / `登录态已失效`）。 */
+export function isRaccoonSessionDeadError(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  for (const sig of [
+    '200009',
+    'authorization_verify_error',
+    '登录态已失效',
+    '凭证已失效',
+    '请重新登录',
+  ]) {
+    if (lower.includes(sig)) return true
+  }
+  return false
+}
+
 /** 一次性登录奖励的默认额度（服务端未在 popup 里给出时兜底）。 */
 export const RACCOON_LOGIN_REWARD_POINTS = 3000
 
@@ -244,6 +298,8 @@ export function raccoonChatHeaders(
   opts: { title?: string } = {},
 ): Record<string, string> {
   const base = raccoonHeaders(credential, { accept: 'application/json', title: opts.title })
+  // 对话 SDK 路径刻意剥离控制面的设备 ID，避免混带桌面管理端头族引发风控
+  delete base['X-Client-Device-ID']
   return {
     ...base,
     'User-Agent': RACCOON_CHAT_USER_AGENT,
@@ -1043,6 +1099,22 @@ export function prepareRaccoonBody(body: Record<string, unknown>, model: string)
     delete out.temperature
   }
 
+  // 对齐官方 Kimi-K3 采样参数约束：仅当调用方显式传入有限数字时预修正，未传绝不注入
+  if (/kimi[-_]k3/i.test(model)) {
+    const constraints: ReadonlyArray<readonly [string, number]> = [
+      ['top_p', 0.95],
+      ['presence_penalty', 0],
+      ['frequency_penalty', 0],
+    ]
+    for (const [key, want] of constraints) {
+      if (!(key in out)) continue
+      const val = out[key]
+      if (typeof val === 'number' && Number.isFinite(val) && val !== want) {
+        out[key] = want
+      }
+    }
+  }
+
   return JSON.stringify(out)
 }
 
@@ -1176,6 +1248,36 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
         httpStatus: 429,
         retryable: true,
         message: `Raccoon 触发临时风控限制 [200109]（已自动隔离冷却并切换其他账号）：${text.slice(0, 240) || '(空响应)'}`,
+      })
+    }
+
+    // ④ 内容审核业务码（如 100041 / 1026 敏感词）：属请求级拒绝，不换号不罚号
+    if (isRaccoonContentBlockedError(text)) {
+      throw new ProviderError({
+        provider: 'raccoon',
+        httpStatus: 400,
+        retryable: false,
+        message: `Raccoon 内容安全拦截（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
+      })
+    }
+
+    // ⑤ 登录态失效业务码（200009）：归类 401 以便网关尝试续期/切号
+    if (isRaccoonSessionDeadError(text)) {
+      throw new ProviderError({
+        provider: 'raccoon',
+        httpStatus: 401,
+        retryable: true,
+        message: `Raccoon 登录态失效（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
+      })
+    }
+
+    // ⑥ 余额/积分不足业务码（1000007 / 14018）：归类 402 以便网关切号
+    if (isRaccoonQuotaError(text)) {
+      throw new ProviderError({
+        provider: 'raccoon',
+        httpStatus: 402,
+        retryable: true,
+        message: `Raccoon 余额不足（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
       })
     }
 
@@ -1469,8 +1571,9 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
         if (bizType !== 'daily_grant' && !eventName.includes('每日')) continue
         const tsMs = parseBillTimestampMs(item)
         if (tsMs !== undefined && shanghaiDateKey(tsMs) !== todayKey) continue
-        todayBillFound = true
         const pts = readNumber(item.points ?? item.amount ?? item.change_points)
+        if (pts !== undefined && pts <= 0) continue
+        todayBillFound = true
         if (pts !== undefined && pts > 0) dailyPoints = pts
         if (tsMs !== undefined && beforeMs - tsMs > 60_000) {
           billCreatedBeforeCall = true
@@ -1664,7 +1767,11 @@ export const raccoonProvider: Provider = {
    * （`src/raccoon.ts:45-52`），过期时换号立刻可用；
    * 而 401/403 也可能是 refresh_token 已失效（终态），换号同样正确。
    */
-  shouldRotate(status, _bodyText) {
+  shouldRotate(status, bodyText) {
+    if (bodyText !== undefined) {
+      if (isRaccoonContentBlockedError(bodyText)) return false
+      if (isRaccoonQuotaError(bodyText) || isRaccoonSessionDeadError(bodyText)) return true
+    }
     return status === 429 || status === 402 || status === 401 || status === 403
   },
 }

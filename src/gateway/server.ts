@@ -3409,6 +3409,7 @@ export async function handleProviderChat(input: {
       if (
         (providerId === 'croli' && pe?.code === 'croli_account_banned')
         || (providerId === 'raccoon' && pe?.code === 'raccoon_risk_restricted')
+        || (providerId === 'lobsterai' && pe?.code === 'lobsterai_account_restricted')
       ) {
         await pool
           .applyFailure({

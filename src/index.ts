@@ -429,12 +429,14 @@ async function withRefreshRetry<T>(
     const isAuth =
       providerId === 'codearts'
         ? isCodeArtsAuthFailure(0, message)
-        : providerId === 'croli'
-          ? !/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(message)
-            && /auth_error|unauthor|session_expired|invalid.?token|token.?expir|expired|\b401\b/i.test(message)
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|APIG\.0602|\b401\b|\b403\b/i.test(
-              message,
-            )
+        : providerId === 'lobsterai' && /lobsterai_account_restricted|\[40302\]|账号受限/i.test(message)
+          ? false
+          : providerId === 'croli'
+            ? !/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(message)
+              && /auth_error|unauthor|session_expired|invalid.?token|token.?expir|expired|\b401\b/i.test(message)
+            : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|APIG\.0602|\b401\b|\b403\b/i.test(
+                message,
+              )
     if (!isAuth) throw error
 
     const provider = findProvider(providerId)
@@ -5889,6 +5891,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       if (cl !== null) headers.set('content-length', cl)
       // 让浏览器把它当附件下载（前端仍可用 download 属性覆盖文件名）
       headers.set('content-disposition', 'attachment')
+      headers.set('x-content-type-options', 'nosniff')
       headers.set('cache-control', 'private, max-age=300')
       return new Response(upstream.body, { status: 200, headers })
     } catch (error) {
@@ -7091,7 +7094,7 @@ export async function runScheduledProviderCheckins(
     if (provider === undefined || !provider.capabilities.checkin || provider.checkin === undefined) {
       continue
     }
-    if (account.lastCheckinDay === today) {
+    if (account.lastCheckinDay === today || account.lastManualCheckinDay === today) {
       skipped += 1
       continue
     }
@@ -7147,7 +7150,9 @@ export async function runScheduledProviderCheckins(
       }
 
       if (result.requiresManual === true && !result.alreadyDone) {
-        // 只读状态查询 / 需人工处理：未实际领取，不记签到日（否则当天 cron 与面板都谎报已签）
+        // 只读状态查询 / 需人工处理：未实际领取，不记签到日（否则当天 cron 与面板都谎报已签），
+        // 但单独记录 lastManualCheckinDay，避免当日每个定时窗口重复探测上游与刷屏日志。
+        await pool.noteManualCheckinNotified?.(account.uid, now)?.catch(() => {})
         skipped += 1
         console.log(
           `[cron:checkin:${providerId}] ${account.uid} 需人工处理（未记签到日）：`

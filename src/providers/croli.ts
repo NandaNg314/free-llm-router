@@ -13,7 +13,7 @@
  * | 模型目录 | `GET https://ds.croli.net/v1/models` | `Bearer csk_...` + 4 个 `x-croli-*` 设备签名头 |
  * | 流式对话 | `POST https://ds.croli.net/v1/chat/completions` | `Bearer csk_...` + 4 个 `x-croli-*` 设备签名头 |
  * | 余额与自动开户 | `GET /credits/v1/account/balance` (+ 404 → `POST /account/bootstrap`) | `Authorization: Bearer <Clerk JWT>` |
- * | 每日签到与首聊 | `GET /ops/home` → `POST /ops/checkin` (+100) → `POST /ops/events` → `POST /ops/tasks/{id}/claim` (+200) | `Authorization: Bearer <Clerk JWT>` |
+ * | 每日签到与首聊 | `GET /ops/home` → `POST /ops/checkin` (+100) → 若 `daily-first-chat` 已 `claimable` 则 `POST /ops/tasks/{id}/claim` (+200) | `Authorization: Bearer <Clerk JWT>` |
  *
  * ## 安全与纯 Web Standard 红线
  *
@@ -2991,8 +2991,8 @@ async function croliOpsJson(
 /**
  * 执行 Croli 每日任务状态机（最高 `+300` 积分）：
  * 1. `GET /credits/v1/ops/home` 检查 `daily-checkin`；未签则 `POST /credits/v1/ops/checkin`（`+100`）；
- * 2. 检查 `daily-first-chat`：若未完成且非 `claimable`，调 `POST /credits/v1/ops/events` 上报 `agent_turn_completed`，
- *    再刷新 `/ops/home`，当任务变为 `claimable` 时调 `POST /credits/v1/ops/tasks/{id}/claim`（`+200`）。
+ * 2. 检查 `daily-first-chat`：防风控严禁伪造 `POST /credits/v1/ops/events`，仅当任务本身已是 `claimable` 时
+ *    调 `POST /credits/v1/ops/tasks/{id}/claim` 领取（`+200`）。
  */
 export async function checkin(
   credential: ProviderCredential,
@@ -3095,31 +3095,9 @@ export async function checkin(
       firstChatAlreadyDone = true
       notes.push('暂不符合每日首次对话资格')
     } else {
-      let currentTask = task
-      let claimable = getClaimableMilestone(currentTask)
-
-      if (!claimable) {
-        // 上报 agent_turn_completed 事件触发任务完成
-        const eventRes = await opsCall(CROLI_OPS_EVENTS_URL, 'POST', {
-          eventKey: CROLI_FIRST_CHAT_EVENT_KEY,
-          eventId: crypto.randomUUID(),
-          metadata: { source: 'task_center' },
-        })
-        const evPayload = unwrapOpsData(eventRes.data)
-        gained += readAwardedCredits(evPayload)
-
-        // 重新拉取 /ops/home 检查是否变为 claimable 或已完成
-        const updatedHome = await fetchHome()
-        latestHome = updatedHome
-        const updatedFound = findOpsTask(updatedHome, CROLI_FIRST_CHAT_TASK_KEY)
-        if (updatedFound) {
-          currentTask = updatedFound.task
-          claimable = getClaimableMilestone(currentTask)
-        }
-      }
-
+      const claimable = getClaimableMilestone(task)
       if (claimable) {
-        const taskId = String(currentTask['id'] ?? '').trim()
+        const taskId = String(task['id'] ?? '').trim()
         if (taskId) {
           const claimBody: Record<string, unknown> = { milestoneIndex: claimable.milestoneIndex }
           if (claimable.periodKey) claimBody['periodKey'] = claimable.periodKey
@@ -3129,10 +3107,10 @@ export async function checkin(
           gained += claimedCredits
           notes.push(claimedCredits > 0 ? `每日首聊奖励 +${claimedCredits} 积分` : '每日首聊奖励已领取')
         }
-      } else if (isOpsTaskDone(currentTask)) {
-        notes.push('每日首聊奖励已到账')
       } else {
-        notes.push('已上报首次对话事件，等待服务端确认')
+        // 防风控对齐 magpie-croli PR #18：未进行真实对话时严禁在签到流程伪造 ops/events 上报
+        firstChatAlreadyDone = true
+        notes.push('今日尚未完成真实对话，跳过首聊奖励（防风控不伪造上报）')
       }
     }
   }

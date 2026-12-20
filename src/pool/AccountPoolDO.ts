@@ -2249,6 +2249,17 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   /**
+   * 记录「今日定时签到已探测且需人工处理」，避免同一自然日内每个整点窗口重复打上游与刷屏日志。
+   * 严禁写入 `lastCheckinDay` 或调用 `noteSuccess`，保持面板与日志如实显示「未代签」。
+   */
+  async noteManualCheckinNotified(uid: string, now: number): Promise<void> {
+    const state = this.readState(uid)
+    if (state === undefined) return
+    state.lastManualCheckinDay = cstDay(now)
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+  }
+
+  /**
    * **人工**启用/停用某个账号（面板的「停用 / 启用」按钮）。
    *
    * ## ⚠️ 与 `disable()` / `applyFailure` 的区别（不要混用）
