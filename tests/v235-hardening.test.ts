@@ -78,12 +78,14 @@ function makeJwt(expSec: number): string {
 test('buddy/workbuddy refresh：并发 singleflight 合并 + 15s 旧令牌短路复用 + 保留 domain 与剥离前缀', async () => {
   resetBuddyRefreshStateForTest()
   let refreshCalls = 0
+  let capturedDomain = ''
   let capturedOrigin = ''
   let capturedUserId = ''
 
   await withMockFetch((async (_input: RequestInfo | URL, init?: RequestInit) => {
     refreshCalls += 1
     const h = new Headers(init?.headers)
+    capturedDomain = h.get('x-domain') ?? ''
     capturedOrigin = h.get('origin') ?? ''
     capturedUserId = h.get('x-user-id') ?? ''
     await new Promise((r) => setTimeout(r, 30))
@@ -113,7 +115,8 @@ test('buddy/workbuddy refresh：并发 singleflight 合并 + 15s 旧令牌短路
       workbuddyProvider.refresh!(cred, new AbortController().signal),
     ])
     assert.equal(refreshCalls, 1, '3 并发 refresh 应合并为 1 次上游调用')
-    assert.equal(capturedOrigin, 'https://www.workbuddy.ai', '空 realm 应按 workbuddy 兜底到国际域')
+    assert.equal(capturedDomain, 'www.workbuddy.ai', '空 realm 应按 workbuddy 兜底到国际域 X-Domain')
+    assert.equal(capturedOrigin, '', '桌面 RPC 续期不发浏览器 Origin')
     assert.equal(capturedUserId, 'abc-123', 'X-User-Id 应剥离 workbuddy: 前缀')
     assert.equal(r1.accessToken, 'at-new')
     assert.equal(r2.refreshToken, 'rt-new')
@@ -363,14 +366,14 @@ test('workbuddy 403(11140) 不触发 OAuth 刷新；workbuddy→buddy 容灾不�
       refreshCalled = true
       return jsonResp({ code: 0, data: { accessToken: 'new-tok', refreshToken: 'new-rt', expiresIn: 3600 } })
     }
-    if (url.includes('copilot.tencent.com/v3/config')) {
+    if (url.includes('www.workbuddy.cn/v3/config') || url.includes('copilot.tencent.com/v3/config')) {
       cnCatalogCalled = true
       return jsonResp({ data: { models: [{ id: 'deepseek-v4.1-flash', name: 'DS' }] } })
     }
     if (url.includes('www.workbuddy.ai/v2/chat/completions')) {
       return jsonResp({ code: 11140, msg: 'account restricted' }, 403)
     }
-    if (url.includes('copilot.tencent.com/v2/chat/completions')) {
+    if (url.includes('www.workbuddy.cn/v2/chat/completions') || url.includes('copilot.tencent.com/v2/chat/completions')) {
       cnChatCalled = true
       return new Response(
         'data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"}}]}\n\n'

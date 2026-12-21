@@ -112,9 +112,9 @@ export interface Env {
   THREE_D_STS_TOKEN?: string
 }
 
-/** CN 域默认上游（与 Go 侧 `internal/upstream/client.go:693-695` 一致）。 */
+/** CN 域默认上游（主对话与登录走官方 WorkBuddy 桌面端入口 `www.workbuddy.cn`）。 */
 export const DEFAULT_UPSTREAM = {
-  chat: 'https://copilot.tencent.com',
+  chat: 'https://www.workbuddy.cn',
   billing: 'https://www.codebuddy.cn',
   web: 'https://www.workbuddy.cn',
 } as const

@@ -119,7 +119,7 @@
 
   "vars": {
     // 上游域名（CN 域）。global 域留作后续扩展。
-    "UPSTREAM_CHAT_BASE": "https://copilot.tencent.com",
+    "UPSTREAM_CHAT_BASE": "https://www.workbuddy.cn",
     "UPSTREAM_BILLING_BASE": "https://www.codebuddy.cn",
     "UPSTREAM_WEB_BASE": "https://www.workbuddy.cn"
   }

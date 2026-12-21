@@ -196,13 +196,13 @@ interface VariantConfig {
 /**
  * 国内版（腾讯 CodeBuddy / WorkBuddy 中国区）。
  *
- * 端点来自参考项目 `src/product.ts:269-274`（`id: 'buddy'`，
- * `endpoint: 'https://copilot.tencent.com'`）。
+ * 2026-12 升级至官方 WorkBuddy 桌面端主入口 `https://www.workbuddy.cn`
+ * （`copilot.tencent.com` 为旧备用入口，不再用于主对话与登录）。
  */
 export const BUDDY_CN: VariantConfig = {
   id: 'buddy',
   name: 'Buddy（国内版）',
-  chatBase: 'https://copilot.tencent.com',
+  chatBase: 'https://www.workbuddy.cn',
   billingBase: 'https://www.codebuddy.cn',
   webBase: 'https://www.workbuddy.cn',
   checkin: true,
