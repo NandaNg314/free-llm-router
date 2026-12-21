@@ -136,7 +136,10 @@ test('🔴 入口 HTML 引用的每个 /panel/ 资源都必须真的嵌进了 ma
   const html = panelAsset('/panel/')?.body ?? ''
   const refs = [...html.matchAll(/(?:src|href)="(\/panel\/[^"]+)"/g)].map((m) => m[1])
   assert.ok(refs.length >= 3, `入口应至少引用主题脚本、主 JS 与 CSS（实际 ${refs.length} 个）`)
-  for (const r of refs) assert.ok(panelAsset(r), `入口引用的 ${r} 不在嵌入产物里 —— 重新跑 npm run build:web`)
+  for (const r of refs) {
+    const clean = r.split('?')[0] ?? r
+    assert.ok(panelAsset(clean), `入口引用的 ${r} 不在嵌入产物里 —— 重新跑 npm run build:web`)
+  }
   assert.ok(refs.some((r) => r.endsWith('.css')), '应引用样式表')
   assert.ok(refs.some((r) => /\/assets\/index-[\w-]+\.js$/.test(r)), '应引用主 bundle')
 })

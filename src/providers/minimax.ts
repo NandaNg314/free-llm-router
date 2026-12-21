@@ -1548,6 +1548,29 @@ function withTimezone(path: string, timezoneId: string): string {
   return url.toString()
 }
 
+/**
+ * 网络层瞬时失败（`fetch failed` / `Connect Timeout Error`）的重试次数与间隔。
+ *
+ * 线上实测（tyvps 容器 → `agent.minimax.cn`）：首次连接可能耗时 5s 以上甚至
+ * 触发 undici 默认 10s connect timeout，之后连接很快（0.2–0.3s）。一次瞬时抖动
+ * 就让当天签到直接失败，故对**纯网络异常**（非 HTTP/业务错误）重试一次。
+ */
+const NETWORK_RETRY_ATTEMPTS = 2
+const NETWORK_RETRY_DELAY_MS = 350
+
+/** 把 undici 的 `fetch failed` 附带的真实原因（connect timeout / ECONNRESET 等）带出来。 */
+function describeFetchError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const cause = (error as { cause?: unknown }).cause
+  if (cause instanceof Error && cause.message !== '' && cause.message !== error.message) {
+    const code = (cause as { code?: unknown }).code
+    return `${error.message}（${cause.message}${typeof code === 'string' && code !== '' ? ` / ${code}` : ''}）`
+  }
+  const code = (cause as { code?: unknown } | undefined)?.code
+  if (typeof code === 'string' && code !== '') return `${error.message}（${code}）`
+  return error.message
+}
+
 /** 一次业务请求的结果（业务失败也作为数据返回，由调用方决定语义）。 */
 interface EnvelopeResult {
   ok: boolean
@@ -1584,16 +1607,29 @@ async function requestEnvelope(
   init: { method: string; body?: string },
   signal: AbortSignal,
 ): Promise<EnvelopeResult> {
-  let res: Response
-  try {
-    res = await fetch(url, {
-      method: init.method,
-      headers: businessHeaders(accessToken),
-      ...(init.body === undefined ? {} : { body: init.body }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
-    })
-  } catch (error) {
-    return { ok: false, code: -1, message: error instanceof Error ? error.message : String(error) }
+  let res: Response | undefined
+  let lastError: unknown
+  for (let attempt = 0; attempt < NETWORK_RETRY_ATTEMPTS; attempt += 1) {
+    if (signal.aborted) break
+    try {
+      res = await fetch(url, {
+        method: init.method,
+        headers: businessHeaders(accessToken),
+        ...(init.body === undefined ? {} : { body: init.body }),
+        // 每次尝试都用新的超时 signal（复用同一个会在首次超时后永久 aborted）
+        signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+      })
+      break
+    } catch (error) {
+      lastError = error
+      if (signal.aborted) break
+      if (attempt + 1 < NETWORK_RETRY_ATTEMPTS) {
+        await new Promise<void>((resolve) => setTimeout(resolve, NETWORK_RETRY_DELAY_MS * (attempt + 1)))
+      }
+    }
+  }
+  if (res === undefined) {
+    return { ok: false, code: -1, message: describeFetchError(lastError) }
   }
 
   const text = await res.text().catch(() => '')
@@ -1779,7 +1815,7 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
       provider: ID,
       httpStatus: result.code,
       message: `MiniMax 余额查询失败：${result.message}`,
-      retryable: result.code === 429 || result.code === 402,
+      retryable: result.code === 429 || result.code === 402 || result.code === -1,
     })
   }
   const data = unwrapEnvelope(result.payload)
@@ -1857,7 +1893,7 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
       provider: ID,
       httpStatus: result.code,
       message: `MiniMax 签到失败（timezone_id=${timezoneId}）：${result.message}`,
-      retryable: result.code === 429 || result.code === 402,
+      retryable: result.code === 429 || result.code === 402 || result.code === -1,
     })
   }
 

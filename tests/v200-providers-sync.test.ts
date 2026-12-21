@@ -988,6 +988,44 @@ test('minimax：balance 请求携带 ?page_size=100 防止分页截断', async (
   })
 })
 
+test('minimax：网络层 fetch failed 自动重试一次，并在错误里带出真实 cause', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  let calls = 0
+  await withMockFetch((async () => {
+    calls += 1
+    if (calls === 1) {
+      const cause = Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' })
+      throw new TypeError('fetch failed', { cause })
+    }
+    return jsonResponse({
+      base_resp: { status_code: 0, status_msg: 'ok' },
+      total_count: 1,
+      details: [{ remaining_amount: '300' }],
+    })
+  }) as unknown as typeof fetch, async () => {
+    const bal = await minimaxProvider.balance!(cred, AbortSignal.timeout(10_000))
+    assert.equal(calls, 2, '首次网络失败后应重试一次')
+    assert.equal(bal.total, 300)
+  })
+
+  let failCalls = 0
+  await withMockFetch((async () => {
+    failCalls += 1
+    const cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+    throw new TypeError('fetch failed', { cause })
+  }) as unknown as typeof fetch, async () => {
+    await assert.rejects(
+      minimaxProvider.checkin!(cred, AbortSignal.timeout(10_000)),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.match(err.message, /fetch failed（socket hang up \/ ECONNRESET）/)
+        return true
+      },
+    )
+    assert.equal(failCalls, 2, '持续网络失败共尝试 2 次')
+  })
+})
+
 test('modelscope：过滤全部 8 条僵尸模型、流式自动补 include_usage、region=intl 切国际端点', async () => {
   const retired = [
     'deepseek-ai/DeepSeek-V4-Flash-0731',

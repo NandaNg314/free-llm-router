@@ -1645,7 +1645,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         headers: {
           ...securityHeaders(),
           'content-type': icon.contentType,
-          'cache-control': 'public, max-age=86400',
+          'cache-control': 'no-cache',
           'x-robots-tag': 'noindex, nofollow',
         },
       })

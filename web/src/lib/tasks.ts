@@ -99,6 +99,24 @@ export function classifyCheckinRow(r: CheckinRow): CheckinRowStatus {
   return 'failed'
 }
 
+/** 汇总一组签到结果（成功 / 已签过 / 需手动 / 跳过 / 失败）。 */
+export function summarizeCheckin(results: CheckinRow[]): CheckinSummary {
+  let ok = 0
+  let alreadyDone = 0
+  let manual = 0
+  let skipped = 0
+  let failed = 0
+  for (const row of results) {
+    const st = classifyCheckinRow(row)
+    if (st === 'ok') ok += 1
+    else if (st === 'already') alreadyDone += 1
+    else if (st === 'manual') manual += 1
+    else if (st === 'skipped') skipped += 1
+    else failed += 1
+  }
+  return { total: results.length, ok, alreadyDone, manual, skipped, failed, results }
+}
+
 /** 全部供应商一键签到 —— 两个分片都签（国际版账号在 global）。 */
 export function useCheckinAll() {
   const refresh = useRefreshAfterTask()
@@ -109,20 +127,7 @@ export function useCheckinAll() {
         const r = await api<{ results: Omit<CheckinRow, 'realm'>[] }>('/admin/checkin/all', { json: { realm }, timeoutMs: LONG })
         for (const row of r.results) results.push({ ...row, realm })
       }
-      let ok = 0
-      let alreadyDone = 0
-      let manual = 0
-      let skipped = 0
-      let failed = 0
-      for (const row of results) {
-        const st = classifyCheckinRow(row)
-        if (st === 'ok') ok += 1
-        else if (st === 'already') alreadyDone += 1
-        else if (st === 'manual') manual += 1
-        else if (st === 'skipped') skipped += 1
-        else failed += 1
-      }
-      return { total: results.length, ok, alreadyDone, manual, skipped, failed, results }
+      return summarizeCheckin(results)
     },
     onSuccess: (s) => {
       refresh()
@@ -139,6 +144,40 @@ export function useCheckinAll() {
       toast[s.failed > 0 || s.manual > 0 ? 'warning' : 'success'](`签到完成：${parts.join(' · ')}`)
     },
     onError: (e) => toast.error('签到失败', { description: e.message }),
+  })
+}
+
+/**
+ * 只重新检查单个供应商的签到状态（例如用户在官网手动完成滑块领取后点「刷新状态」）。
+ * 仍然两个分片都查，避免漏掉国际版分片。
+ */
+export function useCheckinProvider() {
+  const refresh = useRefreshAfterTask()
+  return useMutation<CheckinSummary, Error, string>({
+    mutationFn: async (provider) => {
+      const results: CheckinRow[] = []
+      for (const realm of REALMS) {
+        const r = await api<{ results: Omit<CheckinRow, 'realm'>[] }>('/admin/checkin/all', {
+          json: { realm, provider },
+          timeoutMs: LONG,
+        })
+        for (const row of r.results) results.push({ ...row, realm })
+      }
+      return summarizeCheckin(results)
+    },
+    onSuccess: (s, provider) => {
+      refresh()
+      if (s.total === 0) {
+        toast.info('没有可检查的账号')
+        return
+      }
+      if (s.ok > 0) toast.success(`已确认领取：新签 ${s.ok} 个账号`)
+      else if (s.alreadyDone > 0) toast.success('已确认今日领取完成')
+      else if (s.manual > 0) toast.warning(`${provider} 仍需到官网完成滑块领取`)
+      else if (s.failed > 0) toast.error('刷新状态失败', { description: s.results.find((r) => !r.ok && !r.skipped)?.detail })
+      else toast.info('状态已刷新')
+    },
+    onError: (e) => toast.error('刷新状态失败', { description: e.message }),
   })
 }
 

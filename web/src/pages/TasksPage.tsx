@@ -26,8 +26,10 @@ import { useAccounts, useProviders } from '@/lib/queries'
 import { navigate } from '@/lib/router'
 import {
   classifyCheckinRow,
+  summarizeCheckin,
   useCheckCompensation,
   useCheckinAll,
+  useCheckinProvider,
   useClaimCompensation,
   useDailyAll,
   useTaskStatus,
@@ -186,6 +188,7 @@ function MetaRow({ label, children }: { label: string; children: ReactNode }) {
 
 export function TasksPage() {
   const checkin = useCheckinAll()
+  const refreshProvider = useCheckinProvider()
   const daily = useDailyAll()
   const check = useCheckCompensation()
   const claim = useClaimCompensation()
@@ -254,7 +257,9 @@ export function TasksPage() {
 
   const runningTaskName = checkin.isPending
     ? '每日签到（全部供应商）'
-    : daily.isPending
+    : refreshProvider.isPending
+      ? '刷新 Raccoon 签到状态'
+      : daily.isPending
       ? 'Buddy 每日任务入队'
       : check.isPending
         ? '限时补偿积分 · 查状态'
@@ -264,6 +269,21 @@ export function TasksPage() {
 
   const busy = Boolean(runningTaskName)
   const auto = routing.data?.autoTaskCron !== false
+
+  /** 用户在官网手动完成滑块领取后，只重新检查 Raccoon 并把结果合并回当前表格。 */
+  const handleRefreshRaccoon = () => {
+    refreshProvider.mutate('raccoon', {
+      onSuccess: (summary) => {
+        setLast((prev) => {
+          if (prev === null || prev.kind !== 'checkin') {
+            return { kind: 'checkin', at: Date.now(), data: summary }
+          }
+          const kept = prev.data.results.filter((r) => r.provider !== 'raccoon')
+          return { kind: 'checkin', at: Date.now(), data: summarizeCheckin([...kept, ...summary.results]) }
+        })
+      },
+    })
+  }
 
   return (
     <>
@@ -371,7 +391,7 @@ export function TasksPage() {
                   </>
                 )}
                 {coverage.manualNoticeProviders.length > 0 ? (
-                  <> {coverage.manualNoticeProviders.join(' / ')} 需滑块或官方客户端操作，结果会标为「需手动处理」。</>
+                  <> {coverage.manualNoticeProviders.join(' / ')} 需在官网/官方客户端手动操作（结果行提供官网入口与刷新状态）。</>
                 ) : (
                   <> Raccoon 滑块 / DoubaoWork 电脑版等需人工操作的账号会标为「需手动处理」。</>
                 )}
@@ -544,7 +564,13 @@ export function TasksPage() {
             <Skeleton className="h-9" />
           </div>
         ) : last ? (
-          <ResultTable last={last} nameOf={nameOf} providerName={providerName} />
+          <ResultTable
+            last={last}
+            nameOf={nameOf}
+            providerName={providerName}
+            onRefreshRaccoon={handleRefreshRaccoon}
+            refreshingRaccoon={refreshProvider.isPending}
+          />
         ) : (
           <Empty icon={<ListChecks strokeWidth={1.75} />} title="暂无手动执行结果">
             点击上方「一键签到」「执行每日任务」或「查状态 / 领取补偿」后，逐账号状态与详细说明将展示于此。
@@ -743,10 +769,14 @@ function ResultTable({
   last,
   nameOf,
   providerName,
+  onRefreshRaccoon,
+  refreshingRaccoon,
 }: {
   last: Last
   nameOf: (uid: string, n?: string) => string
   providerName: (id: string) => string
+  onRefreshRaccoon: () => void
+  refreshingRaccoon: boolean
 }) {
   const rows = rowsOf(last, nameOf)
   if (!rows.length) {
@@ -862,6 +892,27 @@ function ResultTable({
                 </TD>
                 <TD className={cn('min-w-[220px] whitespace-normal break-words text-[12.5px] leading-relaxed', r.status === 'fail' ? 'text-danger' : 'text-muted-foreground')}>
                   {r.detail}
+                  {r.provider === 'raccoon' && r.status === 'manual' && (
+                    <div className="mt-2 flex flex-wrap items-center gap-2">
+                      <a
+                        href="https://xiaohuanxiong.com/work"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-primary inline-flex items-center gap-1 font-medium underline decoration-dotted underline-offset-2"
+                      >
+                        打开官网领取
+                      </a>
+                      <span className="text-muted-foreground/40">·</span>
+                      <button
+                        type="button"
+                        onClick={onRefreshRaccoon}
+                        disabled={refreshingRaccoon}
+                        className="text-primary cursor-pointer font-medium underline decoration-dotted underline-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {refreshingRaccoon ? '刷新中…' : '我已领取，刷新状态'}
+                      </button>
+                    </div>
+                  )}
                 </TD>
               </TR>
             )
