@@ -2144,9 +2144,13 @@ export class AccountPoolDO extends DurableObject<Env> {
      * ⚠️ 与 `setAccountDisabled` 无关：`disabled` 不在本方法里动（见上面的 `reason` 守卫）。
      */
     state.restrictedUntil = 0
-    // 重新导入凭据或解冻时一并清除待重登标记（保留手动 disabled 不变）
+    // 重新导入凭据或解冻时一并清除待重登/不可续期/吊销标记（保留手动 disabled 不变）
     delete state.needsRelogin
     delete state.reloginReason
+    delete state.nonRenewable
+    delete state.refreshRevoked
+    delete state.lastAuthError
+    delete state.lastAuthErrorAt
     state.authFailStreak = 0
     // ⚠️ **必须一起清空采样历史**：revive 的语义是「人工判定这个号是好的，解冻」。
     // 若不清，上一轮触发熔断前的高消耗采样仍在观察窗口内（默认 1 小时），
@@ -2473,6 +2477,39 @@ export class AccountPoolDO extends DurableObject<Env> {
         writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
       }
     }
+  }
+
+  /**
+   * 仅合并写入凭据的 `extras` 字段（从库内最新凭据读取 `accessToken`/`refreshToken`/`expiresAt`），
+   * 避免慢请求结束回写 extras 时把并发刷新刚落盘的新令牌覆写回旧令牌。
+   */
+  async patchCredentialExtras(
+    uid: string,
+    extrasPatch: Record<string, string>,
+    now: number,
+  ): Promise<boolean> {
+    const entries = Object.entries(extrasPatch)
+    if (entries.length === 0) return false
+    const current = (await this.getCredential(uid)) as Record<string, unknown> | undefined
+    if (current === undefined || typeof current !== 'object') return false
+    const curExtras =
+      typeof current['extras'] === 'object' && current['extras'] !== null && !Array.isArray(current['extras'])
+        ? { ...(current['extras'] as Record<string, string>) }
+        : {}
+    let changed = false
+    for (const [k, v] of entries) {
+      if (curExtras[k] !== v) {
+        curExtras[k] = v
+        changed = true
+      }
+    }
+    if (!changed) return false
+    const merged = { ...current, extras: curExtras }
+    const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
+    const ciphertext = await encryptCredential(key, merged)
+    writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
+    this.credentialCache.set(uid, merged)
+    return true
   }
 
   /**

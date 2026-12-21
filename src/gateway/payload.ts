@@ -965,7 +965,8 @@ export function padEmptyTextParts(messages: unknown[]): unknown[] {
 const REASONING_MIRROR_PREFIXES = ['kimi', 'glm', 'minimax', 'mimo', 'step', 'space-bunny'] as const
 
 export function mirrorReasoningContent(messages: unknown[], model: unknown): unknown[] {
-  const bare = bareModel(model)
+  // 剥离商汤小浣熊 sn- 前缀，使 raccoon/sn-kimi-* / sn-glm-* / sn-minimax-* 也能命中镜像
+  const bare = bareModel(model).replace(/^sn-/, '')
   if (bare === '' || !REASONING_MIRROR_PREFIXES.some((prefix) => bare.startsWith(prefix))) return messages
   let changed = false
   const out = messages.map((m) => {

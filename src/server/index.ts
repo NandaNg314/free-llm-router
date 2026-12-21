@@ -540,7 +540,9 @@ export function startServer(options: ServerOptions = {}) {
     const CST_OFFSET_MS = 8 * 60 * 60 * 1000
     const HOUR_MS = 60 * 60 * 1000
     const hourKeyOf = (at: number): number => Math.floor((at + CST_OFFSET_MS) / HOUR_MS)
-    let lastHourKey = -1
+    // 启动时锚定到当前小时戳：避免每次发版/重启 30s 内无视分钟立即触发整点续期扫描，
+    // 与 T+20s 的启动余额预热（warm_sweep）并发撞车导致 OAuth2 refresh_token 重放吊销。
+    let lastHourKey = hourKeyOf(Date.now())
 
     const checkCron = async () => {
       const now = Date.now()

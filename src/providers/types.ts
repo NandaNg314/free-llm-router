@@ -111,6 +111,8 @@ export interface ChatRequest {
    * 其余 provider 不读这个字段（国内服实测不需要）。
    */
   conversation?: ConversationContext
+  /** 账号级会话链（b3 三件套）开关覆盖（可选，不传回落全局）。 */
+  sessionTrace?: boolean
 }
 
 /** 模型目录条目（统一形状）。 */

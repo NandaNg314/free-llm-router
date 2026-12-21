@@ -19,7 +19,7 @@
  */
 
 import { TaskRunnerDO, type RunContext, type TaskStep } from './taskrunner/TaskRunnerDO.js'
-import { classify } from './upstream/client.js'
+import { classify, UpstreamError } from './upstream/client.js'
 import { diagnoseAccount, extractPaidStatusFromSummary, healthy } from './pool/state.js'
 import { AccountPoolDO, type PersistedCorsConfig } from './pool/AccountPoolDO.js'
 import { shouldSkipScheduledRun } from './taskrunner/dedup.js'
@@ -82,7 +82,45 @@ const CLINE_DEVICE_MIN_INTERVAL_MS = 1_000
 const CLINE_LOGIN_SESSION_GRACE_MS = 60_000
 import type { AccountState } from './pool/state.js'
 import type { Provider, ProviderModel } from './providers/types.js'
-import { isRefreshRevokedError, type LoginCredential } from './upstream/auth.js'
+import {
+  isRefreshRevokedError,
+  type LoginCredential,
+} from './upstream/auth.js'
+import { shouldRefreshRaccoonCredential } from './providers/raccoon.js'
+
+/** 安全回写凭据 extras：优先走 patchCredentialExtras 合并到库内最新令牌，防慢请求覆写刚刷新的 refreshToken。 */
+async function syncCredentialExtras(
+  pool: DurableObjectStub<AccountPoolDO>,
+  uid: string,
+  cred: ProviderCredential,
+  now: number,
+): Promise<void> {
+  const maybePatch = (pool as { patchCredentialExtras?: (u: string, p: Record<string, string>, n: number) => Promise<boolean> }).patchCredentialExtras
+  if (typeof maybePatch === 'function') {
+    await maybePatch.call(pool, uid, cred.extras ?? {}, now).catch(() => undefined)
+    return
+  }
+  await pool.putCredential(uid, cred, now).catch(() => undefined)
+}
+
+/** 判定刷新失败是否属于终态需重登（覆盖 Buddy/WorkBuddy/Raccoon 的 refresh_revoked 与 CodeArts）。 */
+function shouldMarkNeedsReloginForRefresh(providerId: string, error: unknown): boolean {
+  if (isRefreshRevokedError(error)) return true
+  return providerId === 'codearts' && isCodeArtsNeedsReloginError(error)
+}
+
+/** 判断签到调用失败是否属于可自动续期重签的鉴权错误（同时兼容 UpstreamError 与 ProviderError 及 200003/200009）。 */
+function isCheckinAuthFailure(err: unknown): boolean {
+  if (err instanceof ProviderError) {
+    if (err.httpStatus === 401 || err.httpStatus === 403) return true
+    return /auth_error|unauthor|200003|200009|登录态已失效|凭证已失效|\b401\b/i.test(err.message)
+  }
+  if (err instanceof UpstreamError) {
+    if (err.httpStatus === 401 || err.httpStatus === 403 || err.kind === 'auth_error') return true
+    return /auth_error|unauthor|200003|200009|登录态已失效|凭证已失效|\b401\b/i.test(err.message)
+  }
+  return false
+}
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
 import { anthropicErrorJson, handleMessages, handleMessagesCountTokens } from './gateway/messages.js'
 import { handleResponses } from './gateway/responses.js'
@@ -473,7 +511,7 @@ async function withRefreshRetry<T>(
       return { credential, value: await call(credential) }
     } finally {
       if (snapshotCredentialExtras(credential) !== beforeExtras) {
-        await pool.putCredential(writeUid, credential, Date.now()).catch(() => undefined)
+        await syncCredentialExtras(pool, writeUid, credential, Date.now())
       }
     }
   } catch (error) {
@@ -495,25 +533,27 @@ async function withRefreshRetry<T>(
         ? isCodeArtsAuthFailure(0, message)
         : providerId === 'lobsterai' && /lobsterai_account_restricted|\[40302\]|账号受限/i.test(message)
           ? false
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|APIG\.0602|\b401\b|\b403\b/i.test(
+          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|\b401\b|\b403\b/i.test(
               message,
             )
     if (!isAuth) throw error
 
-    const provider = findProvider(providerId)
+    const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
     if (provider?.refresh === undefined) throw error
 
     let fresh: ProviderCredential
     try {
       fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
     } catch (refreshErr) {
-      if (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr)) {
+      if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
         const storageUid =
           credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
         const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-        const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now()).catch(() => false)
+        const revoked = isRefreshRevokedError(refreshErr)
+        const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
+        const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
         if (!marked && storageUid !== credential.uid) {
-          await pool.markNeedsRelogin(credential.uid, reason, Date.now()).catch(() => false)
+          await pool.markNeedsRelogin(credential.uid, reason, Date.now(), opts).catch(() => false)
         }
       }
       throw refreshErr
@@ -525,7 +565,7 @@ async function withRefreshRetry<T>(
       return { credential: fresh, value: await call(fresh) }
     } finally {
       if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
-        await pool.putCredential(writeUid, fresh, Date.now()).catch(() => undefined)
+        await syncCredentialExtras(pool, writeUid, fresh, Date.now())
       }
     }
   }
@@ -1992,6 +2032,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const accounts = await pool.listAccounts(realm, now)
       for (const account of accounts) {
         if (singleUid && account.uid !== body.uid) continue
+        if (!singleUid && (account.disabled || account.needsRelogin === true || account.nonRenewable === true)) {
+          continue
+        }
         const providerId = account.provider ?? DEFAULT_PROVIDER
         // ⚠️ 同 cron：buddy 必须用绑定版（它的 balance 闭包依赖 env）。
         const template = findProvider(providerId)
@@ -2040,8 +2083,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           results.push({ uid: account.uid, provider: providerId, ok: true, credits: b.total })
         } catch (error) {
           const errMsg = error instanceof Error ? error.message : String(error)
-          if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
-            await pool.markNeedsRelogin(account.uid, errMsg, now).catch(() => false)
+          if (shouldMarkNeedsReloginForRefresh(providerId, error)) {
+            await pool
+              .markNeedsRelogin(
+                account.uid,
+                errMsg,
+                now,
+                isRefreshRevokedError(error) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+              )
+              .catch(() => false)
           }
           // ⚠️ 失败**不写 0**：查不到 ≠ 没钱了。
           results.push({
@@ -3416,6 +3466,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         results.push({ uid: account.uid, provider: providerId, ok: false, detail: '账号已禁用' })
         continue
       }
+      if (account.needsRelogin === true) {
+        results.push({ uid: account.uid, provider: providerId, ok: false, skipped: true, detail: '账号需重新登录，跳过签到' })
+        continue
+      }
       const provider = findProvider(providerId)
       if (provider === undefined) {
         results.push({ uid: account.uid, provider: providerId, ok: false, detail: '未知供应商' })
@@ -3446,10 +3500,22 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
             try {
               r = await boundIntl.checkin(credential, AbortSignal.timeout(30_000))
             } catch (err) {
-              const isAuthFail = err instanceof ProviderError && (err.httpStatus === 401 || err.httpStatus === 403)
-              if (isAuthFail && boundIntl.refresh !== undefined && credential.refreshToken !== '') {
-                credential = await boundIntl.refresh(credential, AbortSignal.timeout(20_000))
-                await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+              if (isCheckinAuthFailure(err) && boundIntl.refresh !== undefined && credential.refreshToken !== '') {
+                try {
+                  credential = await boundIntl.refresh(credential, AbortSignal.timeout(20_000))
+                  await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+                } catch (refreshErr) {
+                  if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                    const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+                    await pool.markNeedsRelogin(
+                      account.uid,
+                      msg,
+                      Date.now(),
+                      isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                    ).catch(() => false)
+                  }
+                  throw refreshErr
+                }
                 r = await boundIntl.checkin(credential, AbortSignal.timeout(30_000))
               } else {
                 throw err
@@ -3532,11 +3598,23 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         try {
           r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
         } catch (err) {
-          // 与 cron 同口径：凭据刚好过期时 401/403 自动续期后重签一次
-          const isAuthFail = err instanceof ProviderError && (err.httpStatus === 401 || err.httpStatus === 403)
-          if (isAuthFail && bound.refresh !== undefined && credential.refreshToken !== '') {
-            credential = await bound.refresh(credential, AbortSignal.timeout(20_000))
-            await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+          // 与 cron 同口径：凭据刚好过期时 401/403（含 UpstreamError 与 Raccoon 业务码）自动续期后重签一次
+          if (isCheckinAuthFailure(err) && bound.refresh !== undefined && credential.refreshToken !== '') {
+            try {
+              credential = await bound.refresh(credential, AbortSignal.timeout(20_000))
+              await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+            } catch (refreshErr) {
+              if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+                await pool.markNeedsRelogin(
+                  account.uid,
+                  msg,
+                  Date.now(),
+                  isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                ).catch(() => false)
+              }
+              throw refreshErr
+            }
             r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
           } else {
             throw err
@@ -3589,7 +3667,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         })
       } finally {
         if (snapshotCredentialExtras(credential) !== beforeExtras) {
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, credential, Date.now())
         }
       }
     }
@@ -3623,15 +3701,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
     for (const account of accounts) {
       if ((account.provider ?? DEFAULT_PROVIDER) !== DEFAULT_PROVIDER) continue
-      if (account.disabled) continue
-      const credential = (await pool.getCredential(account.uid)) as LoginCredential | undefined
-      if (credential === undefined) continue
+      if (account.disabled || account.needsRelogin === true) continue
       try {
         const result = await startRun(env, {
           uid: account.uid,
           nickname: account.nickname,
           realm: account.realm,
-          accessToken: credential.accessToken,
+          // 不在 TaskRunnerDO 持久化明文 accessToken：执行时由 DO 惰性读取最新凭据
+          accessToken: '',
           plan: 'growth',
           // ⚠️ 关键：带上真实对话任务（它们才给积分）。
           // 漏了这个参数，用户点了按钮却拿不到那几个任务的积分。
@@ -4370,7 +4447,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           b = await balanceFn(providerCred, AbortSignal.timeout(30_000))
         } finally {
           if (snapshotCredentialExtras(providerCred) !== beforeExtras) {
-            await pool.putCredential(a.uid, providerCred, Date.now()).catch(() => undefined)
+            await syncCredentialExtras(pool, a.uid, providerCred, Date.now())
           }
         }
         out.push({
@@ -4471,7 +4548,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     let skippedIneligible = 0
 
     for (const a of accounts) {
-      if (onlyUid !== '' ? a.uid !== onlyUid : a.disabled) continue
+      if (onlyUid !== '' ? a.uid !== onlyUid : (a.disabled || a.needsRelogin === true)) continue
       const credential = (await pool.getCredential(a.uid)) as ProviderCredential | undefined
       const enterpriseId = credential?.extras?.enterpriseId || credential?.extras?.enterprise_id
       const eligible =
@@ -6537,7 +6614,7 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
       if (account.disabled) continue
       if (account.needsRelogin === true || account.nonRenewable === true) continue
       const providerId = account.provider ?? DEFAULT_PROVIDER
-      const provider = findProvider(providerId)
+      const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
       // ⚠️ 没有 `refresh` 的家直接跳过（见函数注释的说明）。
       if (provider?.refresh === undefined) continue
 
@@ -6577,7 +6654,12 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
       const expiryKnown = Number.isFinite(expiresAt) && expiresAt > 0
       let due = false
       let reason = ''
-      if (expiryKnown) {
+      if (providerId === 'raccoon') {
+        // Raccoon 按自身 20% 生命周期提前续期，并在 session_capped === 'true' 时停止无效刷新风暴
+        if (credential.extras?.['session_capped'] === 'true') continue
+        due = shouldRefreshRaccoonCredential(credential, now)
+        reason = expiryKnown ? `raccoon 生命周期临近（距过期 ${Math.round((expiresAt - now) / 60_000)} 分钟）` : 'raccoon 到期时间未知'
+      } else if (expiryKnown) {
         // 还没到「提前量」窗口 ⇒ 不动它（避免每个整点都白打一次上游）。
         due = expiresAt - now <= REFRESH_LEAD_MS
         reason = `距过期 ${Math.round((expiresAt - now) / 60_000)} 分钟`
@@ -6767,7 +6849,7 @@ export async function executeAccountBalanceRefresh(
         b = await provider.balance(credential, makeSignal(20_000))
       } finally {
         if (snapshotCredentialExtras(credential) !== beforeBalExtras) {
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, credential, Date.now())
         }
       }
     } catch (error) {
@@ -6776,7 +6858,7 @@ export async function executeAccountBalanceRefresh(
       const isAuth =
         providerId === 'codearts'
           ? isCodeArtsAuthFailure(0, message)
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
+          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
               message,
             )
       if (!isAuth || provider.refresh === undefined) throw error
@@ -6793,7 +6875,7 @@ export async function executeAccountBalanceRefresh(
         b = await provider.balance(fresh, makeSignal(20_000))
       } finally {
         if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
-          await pool.putCredential(account.uid, fresh, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, fresh, Date.now())
         }
       }
     }
@@ -6832,7 +6914,7 @@ export async function executeAccountBalanceRefresh(
       const isAuth =
         providerId === 'codearts'
           ? isCodeArtsAuthFailure(0, message)
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
+          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
               message,
             )
       if (isAuth && provider.refresh !== undefined) {
@@ -7106,17 +7188,29 @@ export async function runScheduledProviderCheckins(
       try {
         result = await provider.checkin(credential, AbortSignal.timeout(30_000))
       } catch (err) {
-        const isAuthFail = err instanceof ProviderError && (err.httpStatus === 401 || err.httpStatus === 403)
-        if (isAuthFail && provider.refresh !== undefined && credential.refreshToken !== '') {
-          credential = await provider.refresh(credential, AbortSignal.timeout(20_000))
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+        if (isCheckinAuthFailure(err) && provider.refresh !== undefined && credential.refreshToken !== '') {
+          try {
+            credential = await provider.refresh(credential, AbortSignal.timeout(20_000))
+            await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+          } catch (refreshErr) {
+            if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+              const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+              await pool.markNeedsRelogin(
+                account.uid,
+                msg,
+                Date.now(),
+                isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+              ).catch(() => false)
+            }
+            throw refreshErr
+          }
           result = await provider.checkin(credential, AbortSignal.timeout(30_000))
         } else {
           throw err
         }
       } finally {
         if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, credential, Date.now())
         }
       }
 
@@ -7124,6 +7218,20 @@ export async function runScheduledProviderCheckins(
         // 只读状态查询 / 需人工处理：未实际领取，不记签到日（否则当天 cron 与面板都谎报已签），
         // 但单独记录 lastManualCheckinDay，避免当日每个定时窗口重复探测上游与刷屏日志。
         await pool.noteManualCheckinNotified?.(account.uid, now)?.catch(() => {})
+        // 若本次同时领到其他奖励（如商汤一次性 +3000 登录奖励），仍回写余额快照
+        if (result.gained > 0 && provider.capabilities.balance && provider.balance !== undefined) {
+          try {
+            const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
+            await pool.updateBalance(account.uid, Date.now(), {
+              credits: bal.total,
+              expiring: bal.expiring,
+              earliestExpiry: bal.earliestExpiry,
+            })
+            await pool.clearHardIfRecovered(account.uid, bal.total, Date.now()).catch(() => {})
+          } catch {
+            // 余额刷新失败不影响已完成的手动签到提示
+          }
+        }
         skipped += 1
         console.log(
           `[cron:checkin:${providerId}] ${account.uid} 需人工处理（未记签到日）：`
@@ -7156,7 +7264,7 @@ export async function runScheduledProviderCheckins(
             // 余额刷新失败不回滚已完成的签到记录
           } finally {
             if (snapshotCredentialExtras(credential) !== beforeExtras) {
-              await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+              await syncCredentialExtras(pool, account.uid, credential, Date.now())
             }
           }
         }

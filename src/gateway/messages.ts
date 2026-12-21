@@ -1048,7 +1048,9 @@ export function toAnthropicSse(
   const applyCarrier = (carrier: Record<string, unknown>): string[] => {
     const out: string[] = []
 
-    const reasoning = typeof carrier.reasoning_content === 'string' ? carrier.reasoning_content : ''
+    const reasoning = typeof carrier.reasoning_content === 'string' && carrier.reasoning_content !== ''
+      ? carrier.reasoning_content
+      : (typeof carrier.reasoning === 'string' ? carrier.reasoning : '')
     if (reasoning !== '') {
       out.push(...openThinking())
       if (thinkingBlockIndex !== undefined) {

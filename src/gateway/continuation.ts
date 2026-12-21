@@ -1186,12 +1186,15 @@ export function wrapContinuationStream(
                 }
                 const delta = isObject(c0.delta) ? c0.delta : undefined
                 if (delta !== undefined) {
-                  const rc = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
+                  const rc = typeof delta.reasoning_content === 'string' && delta.reasoning_content !== ''
+                    ? delta.reasoning_content
+                    : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
                   if (rc !== '') {
                     fullReasoning += rc
                     // 续写段在正文已开始后剥离思考分片，防止下游重开第二个 reasoning 块导致事件乱序
                     if (segmentIndex > 0 && fullText.length > 0) {
                       delete delta.reasoning_content
+                      delete delta.reasoning
                       rebuilt = true
                     } else {
                       deltaNonEmpty = true

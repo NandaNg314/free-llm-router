@@ -270,7 +270,7 @@ export async function refreshCredential(input: {
     // ⚠️ 安全红线：X-Refresh-Token 只能出现在续期请求里（Go 侧 headers.go:214 明确记录）
     'X-Refresh-Token': input.refreshToken,
     'X-Auth-Refresh-Source': 'ide-main',
-    'X-User-Id': input.uid,
+    'X-User-Id': input.uid.replace(/^workbuddy:/, ''),
   }
   if (input.enterpriseId !== '') headers['X-Enterprise-Id'] = input.enterpriseId
 
@@ -380,7 +380,7 @@ export function isRefreshRevokedError(error: unknown): boolean {
     error instanceof Error
       ? `${error.message} ${String((error as { detail?: unknown }).detail ?? '')}`
       : String(error ?? '')
-  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refreshToken 已失效/i.test(
+  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refresh[_ ]?token\s*已失效|refreshToken\s*已失效/i.test(
     text,
   )
 }
