@@ -27,7 +27,7 @@ import {
   type Env,
 } from '../env.js'
 import { createNodeRuntime } from './env.js'
-import { installCnUpstreamProxy, redactProxyUrl } from './cn-proxy.js'
+import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
 export interface ServerOptions {
@@ -624,19 +624,34 @@ export function startServer(options: ServerOptions = {}) {
     }
   })
 
-  // 5. 启动监听（可选国内出口分流代理：仅对国内 WorkBuddy/CodeBuddy 域生效，国际版直连）
+  // 5. 启动监听（可选国内/国际分流出口代理：CN 走广州，Global 按 UID 固定分流多海外 VPS）
   const cnProxyRaw = process.env.CN_UPSTREAM_PROXY?.trim() ?? ''
-  let uninstallCnProxy: (() => void) | undefined
-  if (cnProxyRaw !== '') {
+  const globalPoolRaw = process.env.GLOBAL_EGRESS_PROXIES?.trim() ?? ''
+  const globalPinnedRaw = process.env.GLOBAL_EGRESS_PINNED?.trim() ?? ''
+  let installedProxies: InstalledUpstreamProxies | undefined
+  if (cnProxyRaw !== '' || globalPoolRaw !== '' || globalPinnedRaw !== '') {
     try {
-      uninstallCnProxy = installCnUpstreamProxy(cnProxyRaw)
+      installedProxies = installUpstreamProxies({
+        ...(cnProxyRaw !== '' ? { cnProxyUrl: cnProxyRaw } : {}),
+        ...(globalPoolRaw !== '' ? { globalPoolRaw } : {}),
+        ...(globalPinnedRaw !== '' ? { globalPinnedRaw } : {}),
+      })
     } catch (error) {
       console.error(
-        `⚠️ [CN Proxy] CN_UPSTREAM_PROXY 配置无效，已回退直连：`,
+        `⚠️ [Egress Proxy] 代理配置无效，已回退直连：`,
         error instanceof Error ? error.message : String(error),
       )
     }
   }
+  const globalSummary =
+    installedProxies && installedProxies.globalPool.length > 0
+      ? installedProxies.globalPool
+          .map((n) => `${n.label}(${n.url === 'direct' ? 'direct' : redactProxyUrl(n.url)})`)
+          .join(', ') +
+        (installedProxies.pinnedCount > 0 ? ` · 显式绑定 ${installedProxies.pinnedCount} 号` : '')
+      : installedProxies && installedProxies.pinnedCount > 0
+        ? `显式绑定 ${installedProxies.pinnedCount} 号`
+        : ''
 
   server.listen(port, host, () => {
     if (localMode) {
@@ -657,7 +672,7 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 运行平台: Node.js ${process.version} (${process.arch} - ${process.platform})
   ▸ 数据库  : ${process.env.DATABASE_PATH || './data/router.db'}
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
-  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${uninstallCnProxy ? `\n  ▸ 国内出口: ${redactProxyUrl(cnProxyRaw)} (仅分流国内 Buddy 域)` : ''}
+  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })
@@ -668,9 +683,9 @@ export function startServer(options: ServerOptions = {}) {
     shuttingDown = true
     console.log('\n🛑 正在停止 free-llm-router 服务...')
     stopWarmSweep()
-    if (uninstallCnProxy) {
-      uninstallCnProxy()
-      uninstallCnProxy = undefined
+    if (installedProxies) {
+      installedProxies.uninstall()
+      installedProxies = undefined
     }
     if (cronInterval) clearInterval(cronInterval)
     clearInterval(pruneInterval)

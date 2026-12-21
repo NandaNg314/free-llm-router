@@ -128,8 +128,9 @@ test('requiresManual 每日去重：同日二次 cron 不重锤上游、不写 l
     assert.equal(state.lastCheckinDay, '')
     assert.equal(state.lastManualCheckinDay, today)
 
-    // 同日第二次触发：直接跳过，不再发请求
-    const s2 = await runScheduledProviderCheckins({} as never, now + 3_600_000, [state], fakePool as never)
+    // 同日第二次触发：取不跨北京午夜的时间点（防止 23:00-23:59 运行单测时误跨天）
+    const sameDayNext = cstDay(now + 3_600_000) === today ? now + 3_600_000 : now + 1_000
+    const s2 = await runScheduledProviderCheckins({} as never, sameDayNext, [state], fakePool as never)
     assert.equal(s2.checked, 0)
     assert.equal(s2.skipped, 1)
     assert.equal(checkinCalls, 1, '同日二次 cron 不得重复探测 requiresManual 账号')
