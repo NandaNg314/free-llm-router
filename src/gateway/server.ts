@@ -86,9 +86,11 @@ import {
   AGGREGATE_PROVIDER_ID,
   EXPIRY_NEVER,
   EXPIRY_UNUSABLE,
+  applyCustomAggregateGroups,
   buildVirtualModels,
   rankCandidates,
   type AggregateCandidate,
+  type CustomAggregateGroup,
   type ProviderCatalog,
 } from './aggregate.js'
 import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
@@ -4988,7 +4990,9 @@ async function handleAggregateChat(input: {
       preferFree = routingCfg.aggregatePreferFree !== false
       // aggregate/auto 为多模型并集，不套单键自定义顺序，仅应用免费优先
       if (model !== AGGREGATE_AUTO && model !== '') {
-        customOrder = routingCfg.aggregatePriority?.[model]
+        const explicitPrio = routingCfg.aggregatePriority?.[model]
+        const customGroup = routingCfg.aggregateCustomGroups?.find((g) => g.key === model)
+        customOrder = explicitPrio ?? (customGroup && customGroup.models.length > 0 ? customGroup.models : undefined)
       }
     } catch {
       // 读配置瞬时失败保持默认（免费优先 + 临期优先 + 新版 -1214 优先）
@@ -5103,11 +5107,11 @@ async function handleAggregateChat(input: {
  */
 const AGGREGATE_CATALOG_BUDGET_MS = 12_000
 
-async function loadAggregateCatalog(
+async function loadRawProviderCatalogs(
   env: Env,
   realm: string,
   options: { signal?: AbortSignal } = {},
-): Promise<ReturnType<typeof buildVirtualModels>> {
+): Promise<ProviderCatalog[]> {
   const catalogs: ProviderCatalog[] = []
   const startedAt = Date.now()
   const skipped: string[] = []
@@ -5143,7 +5147,29 @@ async function loadAggregateCatalog(
       `[aggregate] 目录预算 ${AGGREGATE_CATALOG_BUDGET_MS}ms 用尽或请求已取消，本次跳过：${skipped.join(', ')}`,
     )
   }
-  return buildVirtualModels(catalogs)
+  return catalogs
+}
+
+async function loadAggregateCatalog(
+  env: Env,
+  realm: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<ReturnType<typeof buildVirtualModels>> {
+  const catalogs = await loadRawProviderCatalogs(env, realm, options)
+  const baseVirtuals = buildVirtualModels(catalogs)
+  let customGroups: CustomAggregateGroup[] = []
+  let hiddenGroups: string[] = []
+  if (env.ACCOUNT_POOL !== undefined) {
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const cfg = await cnPool.getRoutingConfig()
+      customGroups = cfg.aggregateCustomGroups ?? []
+      hiddenGroups = cfg.aggregateHiddenGroups ?? []
+    } catch {
+      // 忽略瞬时异常，回落内置目录
+    }
+  }
+  return applyCustomAggregateGroups(baseVirtuals, catalogs, { customGroups, hiddenGroups })
 }
 
 /**
@@ -5474,10 +5500,12 @@ async function probeExpiries(
   return out
 }
 
-/** 面板「聚合路由排序」接口返回的单个模型总览。 */
+/** 面板「聚合路由管理」接口返回的单个模型总览。 */
 export interface AggregateOverviewModel {
   key: string
   name: string
+  isBuiltin: boolean
+  isCustomized: boolean
   candidates: Array<{
     provider: string
     realId: string
@@ -5486,35 +5514,86 @@ export interface AggregateOverviewModel {
     price: number
     supportsImage: boolean
     disabled: boolean
+    online: boolean
   }>
 }
 
+/** 面板「添加渠道模型」选择器可用的单个上游模型条目。 */
+export interface AggregateAvailableModel {
+  provider: string
+  realId: string
+  realName: string
+  isFree: boolean
+  price: number
+  disabled: boolean
+}
+
 /**
- * 加载聚合模型的全量候选明细（含停用状态，并按当前 `preferFree` / `aggregatePriority` 预排序）。
+ * 加载聚合分组全量明细（含自定义空分组、隐藏分组、可用模型池与停用状态）。
  */
 export async function loadAggregateOverview(
   env: Env,
   realm: string,
   signal?: AbortSignal,
-): Promise<{ preferFree: boolean; priority: Record<string, string[]>; models: AggregateOverviewModel[] }> {
+): Promise<{
+  preferFree: boolean
+  priority: Record<string, string[]>
+  customGroups: CustomAggregateGroup[]
+  hiddenGroups: string[]
+  builtinKeys: string[]
+  models: AggregateOverviewModel[]
+  availableModels: AggregateAvailableModel[]
+}> {
   let preferFree = true
   let priority: Record<string, string[]> = {}
+  let customGroups: CustomAggregateGroup[] = []
+  let hiddenGroups: string[] = []
   if (env.ACCOUNT_POOL !== undefined) {
     try {
       const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
       const cfg = await cnPool.getRoutingConfig()
       preferFree = cfg.aggregatePreferFree !== false
       priority = cfg.aggregatePriority ?? {}
+      customGroups = cfg.aggregateCustomGroups ?? []
+      hiddenGroups = cfg.aggregateHiddenGroups ?? []
     } catch {
       // 回落默认配置
     }
   }
 
-  const virtuals = await loadAggregateCatalog(env, realm, signal !== undefined ? { signal } : {})
+  const catalogs = await loadRawProviderCatalogs(env, realm, signal !== undefined ? { signal } : {})
+  const baseVirtuals = buildVirtualModels(catalogs)
+  const builtinKeySet = new Set(baseVirtuals.map((v) => v.key))
+  const hiddenSet = new Set(hiddenGroups.map((k) => k.toLowerCase()))
+  const customMap = new Map(customGroups.map((g) => [g.key.toLowerCase(), g]))
+
   const allProviders = new Set<string>()
-  for (const v of virtuals) {
-    for (const c of v.candidates) allProviders.add(c.provider)
+  const onlineMeta = new Map<string, { provider: string; realId: string; realName: string; isFree: boolean; price: number; supportsImage: boolean }>()
+  for (const cat of catalogs) {
+    allProviders.add(cat.provider)
+    for (const m of cat.models) {
+      if (typeof m.id !== 'string' || m.id.trim().length === 0) continue
+      const realName = typeof m.name === 'string' && m.name.length > 0 ? m.name : m.id
+      const hasFinite = typeof m.priceFactor === 'number' && Number.isFinite(m.priceFactor) && m.priceFactor >= 0
+      const isFree = m.isFree === true || m.priceFactor === 0
+      const price = isFree ? 0 : (hasFinite ? (m.priceFactor as number) : -1)
+      onlineMeta.set(`${cat.provider}/${m.id}`.toLowerCase(), {
+        provider: cat.provider,
+        realId: m.id,
+        realName,
+        isFree,
+        price,
+        supportsImage: m.supportsImage === true,
+      })
+    }
   }
+  for (const g of customGroups) {
+    for (const item of g.models) {
+      const slash = item.indexOf('/')
+      if (slash > 0) allProviders.add(item.slice(0, slash).trim())
+    }
+  }
+
   const disabledByProvider = new Map<string, Set<string>>()
   if (env.ACCOUNT_POOL !== undefined) {
     for (const providerId of allProviders) {
@@ -5531,29 +5610,116 @@ export async function loadAggregateOverview(
     }
   }
 
-  const models: AggregateOverviewModel[] = virtuals.map((v) => {
-    const customOrder = priority[v.key]
-    const sorted = rankCandidates(
-      v.candidates,
-      () => EXPIRY_NEVER,
-      { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
-    )
-    return {
-      key: v.key,
-      name: v.name,
-      candidates: sorted.map((c) => ({
-        provider: c.provider,
-        realId: c.realId,
-        realName: c.realName,
-        isFree: c.isFree === true || c.price === 0,
-        price: Number.isFinite(c.price) ? c.price : -1,
-        supportsImage: c.supportsImage,
-        disabled: disabledByProvider.get(c.provider)?.has(c.realId.toLowerCase()) ?? false,
-      })),
-    }
-  })
+  const isDisabled = (provider: string, realId: string) =>
+    disabledByProvider.get(provider)?.has(realId.toLowerCase()) ?? false
 
-  return { preferFree, priority, models }
+  const models: AggregateOverviewModel[] = []
+  const emittedKeys = new Set<string>()
+
+  // 1. 内置可见分组（若被 customGroups 覆盖，以自定义成员和名称为准）
+  for (const v of baseVirtuals) {
+    if (hiddenSet.has(v.key.toLowerCase())) continue
+    emittedKeys.add(v.key.toLowerCase())
+    const override = customMap.get(v.key.toLowerCase())
+    if (override !== undefined) {
+      const rawCandidates = override.models.map((item) => {
+        const slash = item.indexOf('/')
+        const provider = item.slice(0, slash).trim()
+        const realId = item.slice(slash + 1).trim()
+        const meta = onlineMeta.get(`${provider}/${realId}`.toLowerCase())
+        return {
+          provider,
+          realId,
+          realName: meta?.realName ?? realId,
+          isFree: meta?.isFree ?? false,
+          price: meta?.price ?? -1,
+          supportsImage: meta?.supportsImage ?? false,
+          disabled: isDisabled(provider, realId),
+          online: meta !== undefined,
+        }
+      })
+      models.push({
+        key: v.key,
+        name: override.name || v.name,
+        isBuiltin: true,
+        isCustomized: true,
+        candidates: rawCandidates,
+      })
+    } else {
+      const customOrder = priority[v.key]
+      const sorted = rankCandidates(
+        v.candidates,
+        () => EXPIRY_NEVER,
+        { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
+      )
+      models.push({
+        key: v.key,
+        name: v.name,
+        isBuiltin: true,
+        isCustomized: false,
+        candidates: sorted.map((c) => ({
+          provider: c.provider,
+          realId: c.realId,
+          realName: c.realName,
+          isFree: c.isFree === true || c.price === 0,
+          price: Number.isFinite(c.price) ? c.price : -1,
+          supportsImage: c.supportsImage,
+          disabled: isDisabled(c.provider, c.realId),
+          online: true,
+        })),
+      })
+    }
+  }
+
+  // 2. 用户新建的自定义分组（含暂未添加模型的空分组）
+  for (const g of customGroups) {
+    const lk = g.key.toLowerCase()
+    if (emittedKeys.has(lk) || hiddenSet.has(lk)) continue
+    emittedKeys.add(lk)
+    models.push({
+      key: g.key,
+      name: g.name || g.key,
+      isBuiltin: builtinKeySet.has(g.key),
+      isCustomized: true,
+      candidates: g.models.map((item) => {
+        const slash = item.indexOf('/')
+        const provider = item.slice(0, slash).trim()
+        const realId = item.slice(slash + 1).trim()
+        const meta = onlineMeta.get(`${provider}/${realId}`.toLowerCase())
+        return {
+          provider,
+          realId,
+          realName: meta?.realName ?? realId,
+          isFree: meta?.isFree ?? false,
+          price: meta?.price ?? -1,
+          supportsImage: meta?.supportsImage ?? false,
+          disabled: isDisabled(provider, realId),
+          online: meta !== undefined,
+        }
+      }),
+    })
+  }
+
+  const availableModels: AggregateAvailableModel[] = [...onlineMeta.values()]
+    .map((m) => ({
+      provider: m.provider,
+      realId: m.realId,
+      realName: m.realName,
+      isFree: m.isFree,
+      price: m.price,
+      disabled: isDisabled(m.provider, m.realId),
+    }))
+    .sort((a, b) => (a.provider !== b.provider ? a.provider.localeCompare(b.provider) : a.realId.localeCompare(b.realId)))
+
+  return {
+    preferFree,
+    priority,
+    customGroups,
+    hiddenGroups,
+    builtinKeys: [...builtinKeySet],
+    models,
+    availableModels,
+  }
 }
 
 /**

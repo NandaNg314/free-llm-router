@@ -323,7 +323,12 @@ export function ModelsPage() {
               )}
             </div>
           ) : (
-            <span className="text-muted-foreground">—</span>
+            <span
+              className="text-muted-foreground cursor-help"
+              title="上游未下发倍率且暂无单模型扣分记录，产生真实扣分后会自动校准"
+            >
+              —
+            </span>
           )}
         </TD>
         <TD className="whitespace-nowrap">

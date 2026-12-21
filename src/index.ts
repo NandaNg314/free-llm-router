@@ -336,7 +336,9 @@ import { snapshotCredentialExtras, splitModelName, ProviderError, type ProviderC
 import {
   AGGREGATE_AUTO,
   AGGREGATE_PROVIDER_ID,
+  applyCustomAggregateGroups,
   buildVirtualModels,
+  type CustomAggregateGroup,
   type ProviderCatalog,
 } from './gateway/aggregate.js'
 import { aggregateAliasForBareModel } from './providers/canonical-models.js'
@@ -5575,7 +5577,23 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 故不会被上面那个 `byProvider` 循环列出来 —— 必须在这里显式追加，
     // 否则用户看不到 `aggregate/auto` 与各规范名。
     try {
-      const virtuals = buildVirtualModels(fetchedCatalogs)
+      let customGroups: CustomAggregateGroup[] = []
+      let hiddenGroups: string[] = []
+      if (env.ACCOUNT_POOL !== undefined) {
+        try {
+          const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+          const cfg = await cnPool.getRoutingConfig()
+          customGroups = cfg.aggregateCustomGroups ?? []
+          hiddenGroups = cfg.aggregateHiddenGroups ?? []
+        } catch {
+          // 瞬时失败仅回落内置分组
+        }
+      }
+      const virtuals = applyCustomAggregateGroups(
+        buildVirtualModels(fetchedCatalogs),
+        fetchedCatalogs,
+        { customGroups, hiddenGroups },
+      )
       // `auto` 放最前（它是「不指定模型」的入口）
       // ⚠️ `name` **必须给**：面板「模型」页有「名称」列，
       // 缺了就是**整列空白**（实测反馈：19 个 aggregate 条目名称列全空，

@@ -175,6 +175,171 @@ export function sanitizeAggregatePriority(raw: unknown): Record<string, string[]
   return out
 }
 
+/** 自定义聚合分组（可用于新建任意 `aggregate/<key>`，或覆盖内置分组成员与名称）。 */
+export interface CustomAggregateGroup {
+  /** 对外暴露的规范键（如 `coding-ds` → `aggregate/coding-ds`），不得为 `auto`。 */
+  key: string
+  /** 面板与模型目录展示名。 */
+  name: string
+  /** 组内按优先级排列的候选模型列表，格式 `provider/realId`。 */
+  models: string[]
+}
+
+const AGG_GROUP_KEY_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
+
+/** 清洗自定义聚合分组列表（最多 30 组，每组最多 40 个 `provider/model`，大小写不敏感去重）。 */
+export function sanitizeAggregateCustomGroups(raw: unknown): CustomAggregateGroup[] {
+  if (!Array.isArray(raw)) return []
+  const seenKeys = new Set<string>()
+  const out: CustomAggregateGroup[] = []
+  for (const entry of raw) {
+    if (out.length >= 30) break
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const obj = entry as Record<string, unknown>
+    const key = typeof obj.key === 'string' ? obj.key.trim().toLowerCase() : ''
+    if (!AGG_GROUP_KEY_RE.test(key) || key === AGGREGATE_AUTO || seenKeys.has(key)) continue
+    seenKeys.add(key)
+    const rawName = typeof obj.name === 'string' ? obj.name.trim() : ''
+    const name = rawName.length > 0 ? rawName.slice(0, 60) : key
+    const models: string[] = []
+    const seenModels = new Set<string>()
+    if (Array.isArray(obj.models)) {
+      for (const item of obj.models) {
+        if (models.length >= 40) break
+        if (typeof item !== 'string') continue
+        const trimmed = item.trim()
+        if (trimmed.length === 0 || trimmed.length > 120) continue
+        const slash = trimmed.indexOf('/')
+        if (slash <= 0 || slash >= trimmed.length - 1) continue
+        const lower = trimmed.toLowerCase()
+        if (seenModels.has(lower)) continue
+        seenModels.add(lower)
+        models.push(trimmed)
+      }
+    }
+    out.push({ key, name, models })
+  }
+  return out
+}
+
+/** 清洗隐藏的内置聚合分组键列表（最多 20 项，禁止隐藏 `auto`）。 */
+export function sanitizeAggregateHiddenGroups(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of raw) {
+    if (out.length >= 20) break
+    if (typeof item !== 'string') continue
+    const key = item.trim().toLowerCase()
+    if (!AGG_GROUP_KEY_RE.test(key) || key === AGGREGATE_AUTO || seen.has(key)) continue
+    seen.add(key)
+    out.push(key)
+  }
+  return out
+}
+
+function candidateFromModel(provider: string, m: ProviderModel): AggregateCandidate {
+  const name = typeof m.name === 'string' && m.name.length > 0 ? m.name : m.id
+  const hasFiniteFactor =
+    typeof m.priceFactor === 'number' && Number.isFinite(m.priceFactor) && m.priceFactor >= 0
+  let isFree = false
+  let price: number
+  if (m.isFree === true || m.priceFactor === 0) {
+    isFree = true
+    price = 0
+  } else if (hasFiniteFactor) {
+    price = m.priceFactor as number
+  } else {
+    price = priceFactorFromName(name)
+    isFree = price === 0
+  }
+  return {
+    provider,
+    realId: m.id,
+    realName: name,
+    isFree,
+    price,
+    supportsImage: m.supportsImage === true,
+  }
+}
+
+/**
+ * 将用户自定义聚合分组与隐藏规则叠加到 `buildVirtualModels` 产出的内置虚拟模型上。
+ * - 隐藏列表中的分组（含内置与自定义）不会对外暴露；
+ * - 自定义分组若 `models` 为空，不会对外暴露空壳（但面板管理接口仍会返回便于继续添加）；
+ * - 若自定义分组覆盖了内置分组的 `key`，其成员列表与名称以自定义为准。
+ */
+export function applyCustomAggregateGroups(
+  baseVirtuals: readonly VirtualModel[],
+  catalogs: readonly ProviderCatalog[],
+  options?: {
+    customGroups?: readonly CustomAggregateGroup[]
+    hiddenGroups?: readonly string[]
+  },
+): VirtualModel[] {
+  const customGroups = options?.customGroups ?? []
+  const hiddenSet = new Set((options?.hiddenGroups ?? []).map((k) => k.toLowerCase()))
+  if (customGroups.length === 0 && hiddenSet.size === 0) return [...baseVirtuals]
+
+  const metaByKey = new Map<string, AggregateCandidate>()
+  for (const cat of catalogs) {
+    for (const m of cat.models) {
+      if (typeof m.id !== 'string' || m.id.trim().length === 0) continue
+      metaByKey.set(`${cat.provider}/${m.id}`.toLowerCase(), candidateFromModel(cat.provider, m))
+    }
+  }
+
+  const resultMap = new Map<string, VirtualModel>()
+  for (const v of baseVirtuals) {
+    if (hiddenSet.has(v.key.toLowerCase())) continue
+    resultMap.set(v.key, v)
+  }
+
+  for (const g of customGroups) {
+    const key = g.key.trim().toLowerCase()
+    if (!AGG_GROUP_KEY_RE.test(key) || key === AGGREGATE_AUTO || hiddenSet.has(key)) continue
+    const candidates: AggregateCandidate[] = []
+    const seen = new Set<string>()
+    for (const item of g.models) {
+      const slash = item.indexOf('/')
+      if (slash <= 0 || slash >= item.length - 1) continue
+      const provider = item.slice(0, slash).trim()
+      const realId = item.slice(slash + 1).trim()
+      const lk = `${provider}/${realId}`.toLowerCase()
+      if (seen.has(lk)) continue
+      seen.add(lk)
+      const hit = metaByKey.get(lk)
+      if (hit !== undefined) {
+        candidates.push(hit)
+      } else {
+        candidates.push({
+          provider,
+          realId,
+          realName: realId,
+          isFree: false,
+          price: Number.POSITIVE_INFINITY,
+          supportsImage: false,
+        })
+      }
+    }
+    if (candidates.length === 0) {
+      // 用户把内置分组清空时，对外不再暴露该空分组
+      resultMap.delete(key)
+      continue
+    }
+    const existing = resultMap.get(key)
+    const name = g.name.trim() || existing?.name || key
+    resultMap.set(key, {
+      key,
+      name,
+      candidates,
+      supportsImage: imageCapableOf(candidates),
+    })
+  }
+
+  return [...resultMap.values()]
+}
+
 export function buildVirtualModels(catalogs: readonly ProviderCatalog[]): VirtualModel[] {
   const groups = new Map<string, AggregateCandidate[]>()
   for (const cat of catalogs) {

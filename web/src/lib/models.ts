@@ -259,7 +259,10 @@ export function buildProviderUnitRates(
   const factorByModel = new Map<string, number>()
   for (const m of allModels) {
     if (typeof m.priceFactor === 'number' && Number.isFinite(m.priceFactor) && m.priceFactor > 0) {
+      const bare = m.id.includes('/') ? m.id.slice(m.id.indexOf('/') + 1) : m.id
       factorByModel.set(`${m.owned_by}|${m.id}`, m.priceFactor)
+      factorByModel.set(`${m.owned_by}|${m.owned_by}/${bare}`, m.priceFactor)
+      factorByModel.set(`${m.owned_by}|${bare}`, m.priceFactor)
     }
   }
   const acc = new Map<string, { weightedCredit: number; tokens: number }>()
@@ -321,20 +324,25 @@ export function estimatePer100M(
     }
   }
 
-  const stat = costStats?.[`${input.provider}|${input.modelId}`]
+  const bareId = input.modelId.includes('/') ? input.modelId.slice(input.modelId.indexOf('/') + 1) : input.modelId
+  const stat =
+    costStats?.[`${input.provider}|${input.provider}/${bareId}`] ??
+    costStats?.[`${input.provider}|${input.modelId}`] ??
+    costStats?.[`${input.provider}|${bareId}`]
   if (
     stat &&
-    stat.totalTokens >= MIN_MEASURED_TOKENS &&
+    stat.totalTokens >= 1_000 &&
     stat.deltaCredits > 0 &&
     Number.isFinite(stat.creditsPer100M)
   ) {
+    const isSmallSample = stat.totalTokens < MIN_MEASURED_TOKENS
     return {
       credits: stat.creditsPer100M,
       source: 'measured',
       tone: stat.creditsPer100M >= 10_000 ? 'warning' : 'neutral',
       label: formatCreditsCompact(stat.creditsPer100M),
-      sublabel: '实测',
-      title: `基于近 30 天 ${stat.windows} 个单模型扣分窗口实测（${stat.requests} 次请求 / ${Math.round(stat.totalTokens).toLocaleString('zh-CN')} Token 扣 ${stat.deltaCredits} 分）`,
+      sublabel: isSmallSample ? '小样本' : '实测',
+      title: `基于近 30 天 ${stat.windows} 个单模型扣分窗口${isSmallSample ? '（样本量较小，仅供参考）' : '实测'}（${stat.requests} 次请求 / ${Math.round(stat.totalTokens).toLocaleString('zh-CN')} Token 扣 ${stat.deltaCredits} 分）`,
     }
   }
 

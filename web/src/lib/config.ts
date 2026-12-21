@@ -8,6 +8,12 @@ const REALMS: Realm[] = ['cn', 'global']
 
 export type Strategy = 'expiry' | 'roundrobin' | 'random'
 
+export interface CustomAggregateGroup {
+  key: string
+  name: string
+  models: string[]
+}
+
 export interface RoutingConfig {
   strategy: Strategy
   maxRetries: number
@@ -20,6 +26,8 @@ export interface RoutingConfig {
   modelFallbackMap?: Record<string, string[]>
   aggregatePreferFree?: boolean
   aggregatePriority?: Record<string, string[]>
+  aggregateCustomGroups?: CustomAggregateGroup[]
+  aggregateHiddenGroups?: string[]
 }
 
 export interface AggregateCandidateInfo {
@@ -31,11 +39,23 @@ export interface AggregateCandidateInfo {
   price: number
   supportsImage: boolean
   disabled: boolean
+  online?: boolean
+}
+
+export interface AggregateAvailableModel {
+  provider: string
+  realId: string
+  realName: string
+  isFree: boolean
+  price: number
+  disabled: boolean
 }
 
 export interface AggregateOverviewModel {
   key: string
   name: string
+  isBuiltin?: boolean
+  isCustomized?: boolean
   candidates: AggregateCandidateInfo[]
 }
 
@@ -43,7 +63,11 @@ export interface AggregateOverview {
   ok: boolean
   preferFree: boolean
   priority: Record<string, string[]>
+  customGroups?: CustomAggregateGroup[]
+  hiddenGroups?: string[]
+  builtinKeys?: string[]
   models: AggregateOverviewModel[]
+  availableModels?: AggregateAvailableModel[]
 }
 
 export interface UnifiedModelRule {

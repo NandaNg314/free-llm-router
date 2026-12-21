@@ -35,7 +35,12 @@ import {
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
-import { sanitizeAggregatePriority } from '../gateway/aggregate.js'
+import {
+  sanitizeAggregateCustomGroups,
+  sanitizeAggregateHiddenGroups,
+  sanitizeAggregatePriority,
+  type CustomAggregateGroup,
+} from '../gateway/aggregate.js'
 import { appendBalanceSample, detectBurnRate } from './burn-rate.js'
 import {
   type AccountState,
@@ -550,6 +555,10 @@ export interface RoutingConfig {
   aggregatePreferFree?: boolean
   /** 聚合路由自定义候选优先级：`{ "deepseek-v4-1-flash": ["workbuddy/deepseek-v4.1-flash", "loomy/deepseek-v4.1-flash-1214"] }`。 */
   aggregatePriority?: Record<string, string[]>
+  /** 用户新建或覆写成员的自定义聚合分组。 */
+  aggregateCustomGroups?: CustomAggregateGroup[]
+  /** 用户隐藏（删除）的内置聚合分组键。 */
+  aggregateHiddenGroups?: string[]
 }
 
 /** 持久化在 DO 存储中的数据面 CORS 白名单配置（多 isolate 共享、重启不丢）。 */
@@ -1279,6 +1288,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       modelFallbackMap: sanitizeModelFallbackMap(raw?.modelFallbackMap),
       aggregatePreferFree: raw?.aggregatePreferFree !== false,
       aggregatePriority: sanitizeAggregatePriority(raw?.aggregatePriority),
+      aggregateCustomGroups: sanitizeAggregateCustomGroups(raw?.aggregateCustomGroups),
+      aggregateHiddenGroups: sanitizeAggregateHiddenGroups(raw?.aggregateHiddenGroups),
       ...(typeof raw?.autoContinuation === 'boolean' ? { autoContinuation: raw.autoContinuation } : {}),
     }
     this.cachedRoutingConfig = config
@@ -1313,6 +1324,14 @@ export class AccountPoolDO extends DurableObject<Env> {
         input.aggregatePriority !== undefined
           ? sanitizeAggregatePriority(input.aggregatePriority)
           : (cur.aggregatePriority ?? {}),
+      aggregateCustomGroups:
+        input.aggregateCustomGroups !== undefined
+          ? sanitizeAggregateCustomGroups(input.aggregateCustomGroups)
+          : (cur.aggregateCustomGroups ?? []),
+      aggregateHiddenGroups:
+        input.aggregateHiddenGroups !== undefined
+          ? sanitizeAggregateHiddenGroups(input.aggregateHiddenGroups)
+          : (cur.aggregateHiddenGroups ?? []),
       ...(typeof nextAutoCont === 'boolean' ? { autoContinuation: nextAutoCont } : {}),
     }
     await this.ctx.storage.put('systemRoutingConfig', next)
