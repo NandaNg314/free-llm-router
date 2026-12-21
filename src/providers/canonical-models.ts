@@ -215,23 +215,6 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
     'doubao-seed-2.0-code': 'doubao-seed-2-0-code',
   },
 
-  // Croli 渠道常见跨渠道模型别名映射
-  croli: {
-    'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
-    'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
-    'deepseek-v4.1-flash': 'deepseek-v4-1-flash',
-    'glm-5.4': 'glm-5-4',
-    'glm-5.3-flash': 'glm-5-3-flash',
-    'kimi-k3': 'kimi-k3',
-    'kimi-k3.1-pro': 'kimi-k3-1-pro',
-    'minimax-m3.1-flash': 'minimax-m3-1-flash',
-    'minimax-m3.1-flash-preview': 'minimax-m3-1-flash',
-    'minimax-m3-1-flash-preview': 'minimax-m3-1-flash',
-    'qwen-3.8-max': 'qwen3-8-max',
-    'qwen-3-8-max': 'qwen3-8-max',
-    'qwen-3.8-flash': 'qwen3-8-flash',
-    'qwen-3-8-flash': 'qwen3-8-flash',
-  },
 }
 
 /**

@@ -226,6 +226,11 @@ export function createFrameTranslator(): { translate: (rawData: string) => strin
         // ⚠️ **整个流只做这一次判断 + 一次学习**（见上方说明）。
         normalize = needsNormalize(rawData)
         if (normalize) learned = learnEmptyRun(rawData)
+      } else if (normalize === false && needsNormalize(rawData)) {
+        // 首帧干净不代表后续帧干净（例如首帧只有 role、后续帧带 reasoning_content:""）；
+        // 命中后切到净化策略并学习该帧的空值字面量。
+        normalize = true
+        learned = learnEmptyRun(rawData)
       }
       const out = normalize ? dropEmptyFields(rawData, learned) : rawData
       return `data: ${normalizeEmptyChoicesUsageFrame(out)}\n\n`

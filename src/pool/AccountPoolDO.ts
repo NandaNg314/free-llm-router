@@ -913,18 +913,11 @@ export class AccountPoolDO extends DurableObject<Env> {
       }
 
       // ── 永久积分锁过滤（确认零倍率免费模型不扣积分，自动豁免保留线） ──
-      // Croli 每日免费试用额度于次日 08:00 自动补满（creditsEarliestExpiry），
-      // 若已过补满时刻但后台余额快照尚未刷新，允许放行一次由网关实时核验并刷新快照，实现隔天自动恢复。
-      const croliTrialResetDue =
-        (state.provider ?? 'buddy') === 'croli' &&
-        state.creditsEarliestExpiry > 0 &&
-        now >= state.creditsEarliestExpiry
       if (
         !effectiveIsFreeModel &&
         permLocks[state.provider ?? 'buddy'] === true &&
         state.credits > 0 &&
-        state.creditsExpiring === 0 &&
-        !croliTrialResetDue
+        state.creditsExpiring === 0
       ) {
         permLockSkipped += 1
         if (isPin) {
@@ -1921,11 +1914,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     model?: string,
     /** 本次请求实际扣减的积分（若有，将实时从 creditsExpiring / credits 中扣减）。 */
     costCredits?: number,
+    /**
+     * 是否累加 `successCount`。流式路径会在 `onFirstChunk` 与 `onFinish` 各调一次
+     * `noteSuccess`：首帧那次只负责清惩罚态/反证模型冷却，传 `false`；
+     * 收尾那次才计数 —— 否则一次成功请求会把 `successCount` 加 2 次。
+     */
+    countSuccess = true,
   ): Promise<void> {
     const state = this.readState(uid)
     if (state === undefined) return
 
-    state.successCount += 1
+    if (countSuccess) state.successCount += 1
     state.lastSuccess = now
     state.fails = 0
     state.retryCount = 0
@@ -1954,9 +1953,9 @@ export class AccountPoolDO extends DurableObject<Env> {
       if (mc !== undefined && (mc.cause === 'absent' || mc.cause === 'denied')) {
         delete state.modelCooldowns[model]
       }
-      if (mc === undefined || mc.cause === 'absent' || mc.cause === 'denied') {
-        delete state.modelConfirm[model]
-      }
+      // 真实成功即重置坐实计数（含 busy 档）：之后若该模型转为 absent，
+      // 阶梯应重新从首档开始，而不是继承历史 hits 一次跳到 6h/24h。
+      delete state.modelConfirm[model]
     }
 
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
@@ -2009,10 +2008,13 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     // ⚠️ 只改额度、采样与可选付费标识。**绝不动** until / breakerUntil / degradeUntil /
     // modelCooldowns / disabled / fails —— 那是惩罚态，与余额无关。
-    const credits = Math.max(0, Math.trunc(balance.credits))
+    // ⚠️ NaN / Infinity 防护：Math.trunc(NaN) 仍是 NaN，写库后 JSON 变 null，
+    // 还会污染余额采样、误触发烧分率熔断。非有限值一律按 0 落盘。
+    const safe = (v: number): number => (Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : 0)
+    const credits = safe(balance.credits)
     state.credits = credits
-    state.creditsExpiring = Math.max(0, Math.trunc(balance.expiring))
-    state.creditsEarliestExpiry = Math.max(0, Math.trunc(balance.earliestExpiry))
+    state.creditsExpiring = safe(balance.expiring)
+    state.creditsEarliestExpiry = safe(balance.earliestExpiry)
     if (typeof balance.isPaid === 'boolean') {
       state.isPaid = balance.isPaid
     }
@@ -2260,6 +2262,17 @@ export class AccountPoolDO extends DurableObject<Env> {
   }
 
   /**
+   * 记录「今日国际版网页端活跃打卡成功」的 UTC+8 日期。
+   * 与 `noteCheckinDone`（每日签到）分开存，避免两个独立奖励互相压制。
+   */
+  async noteIntlChatDone(uid: string, now: number): Promise<void> {
+    const state = this.readState(uid)
+    if (state === undefined) return
+    state.lastIntlChatDay = cstDay(now)
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+  }
+
+  /**
    * **人工**启用/停用某个账号（面板的「停用 / 启用」按钮）。
    *
    * ## ⚠️ 与 `disable()` / `applyFailure` 的区别（不要混用）
@@ -2420,10 +2433,12 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 若凭据自身携带明确的付费状态（`isPaid` / `extras.isPaid` 等），同步记录到已有账号状态。
    */
   async putCredential(uid: string, credential: unknown, now: number): Promise<void> {
-    this.credentialCache.set(uid, credential)
     const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
     const ciphertext = await encryptCredential(key, credential)
     writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
+    // ⚠️ 必须先加密并成功落盘，再写内存缓存 —— 若先写缓存，缺密钥/写库失败会留下
+    // 一条「幽灵凭据」：getCredential 命中缓存返回未落盘的新值，重启后又变回旧值。
+    this.credentialCache.set(uid, credential)
 
     const inferredPaid = extractPaidStatusFromSummary(credential)
     const state = this.readState(uid)

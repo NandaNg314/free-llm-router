@@ -532,8 +532,9 @@ test('⚠️ /favicon.ico 必须显式处理（否则每次访问多一条 401�
   const src = readFileSync('src/index.ts', 'utf8')
   assert.ok(/path === '\/favicon\.ico'/.test(src), '应显式处理 /favicon.ico')
   const i = src.indexOf("path === '/favicon.ico'")
-  const block = src.slice(i, i + 200)
-  assert.ok(/204/.test(block), '应返回 204 No Content')
+  const block = src.slice(i, i + 700)
+  assert.ok(/panelAsset\('\/panel\/favicon\.svg'\)/.test(block), '应优先返回站点图标')
+  assert.ok(/204/.test(block), '图标缺失时应回落 204 No Content')
   // ⚠️ 必须在**鉴权之前**：否则又变回 401（这正是要修的东西）
   const authIdx = src.indexOf('if (!(await authorized(request, env)))')
   assert.ok(authIdx > 0 && i < authIdx, '⚠️ favicon 处理必须在鉴权之前')

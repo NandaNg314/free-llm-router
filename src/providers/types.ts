@@ -87,6 +87,11 @@ export interface ProviderCapabilities {
    * 否则用户会以为是本服务的缺陷（实测：国际版**上游本就没有**签到接口）。
    */
   checkinBlockedReason?: string
+  /**
+   * 余额查询不可用时的**可读原因**（面板在「查不到余额」时展示）。
+   * 例如 OpenCode Zen 没有积分端点、Gemini API Key 模式无余额接口。
+   */
+  balanceBlockedReason?: string
 }
 
 /** 对话请求（与 OpenAI 兼容，但由各供应商自行转换）。 */
@@ -361,8 +366,8 @@ export function splitModelName(
  * 手工验证时也必须遵守这条 —— 拿到返回值就写回，而不是只看它成不成功。
  */
 /**
- * 对 `credential.extras` 做轻量快照，用于监测 provider 在运行时（如 Croli 设备自注册
- * 与 `csk_` 换取）就地补充了 `extras` 后，触发调用方将变更加密落盘到 AccountPoolDO，
+ * 对 `credential.extras` 做轻量快照，用于监测 provider 在运行时（如 Gemini 静态 Key 标记
+ * 或 OAuth 续期补全字段）就地补充了 `extras` 后，触发调用方将变更加密落盘到 AccountPoolDO，
  * 避免服务重启或 Worker 冷启动后丢弃已注册设备私钥、反复消耗上游设备名额。
  */
 export function snapshotCredentialExtras(credential: ProviderCredential): string {

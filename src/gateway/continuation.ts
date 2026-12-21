@@ -1283,13 +1283,15 @@ export function wrapContinuationStream(
               if (done) break
               if (value === undefined) continue
               buffer += decoder.decode(value, { stream: true })
-              let nl = buffer.indexOf('\n')
+              // ⚠️ 用指针下标推进，整块 chunk 消费完只 slice 一次（避免 O(n²) 字符串复制）
+              let start = 0
+              let nl = buffer.indexOf('\n', start)
               while (nl >= 0) {
-                const line = buffer.slice(0, nl)
-                buffer = buffer.slice(nl + 1)
-                nl = buffer.indexOf('\n')
-                handleLine(line)
+                handleLine(buffer.slice(start, nl))
+                start = nl + 1
+                nl = buffer.indexOf('\n', start)
               }
+              if (start > 0) buffer = buffer.slice(start)
             }
             const rest = (buffer + decoder.decode()).trim()
             if (rest !== '') handleLine(rest)

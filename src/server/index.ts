@@ -28,8 +28,6 @@ import {
 } from '../env.js'
 import { createNodeRuntime } from './env.js'
 import { installCnUpstreamProxy, redactProxyUrl } from './cn-proxy.js'
-import { nodeProxyFetch } from './proxy-fetch.js'
-import { configureCroliEgressPool, setProxyFetchHandler } from '../providers/egress.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
 export interface ServerOptions {
@@ -237,6 +235,28 @@ export function resolveClientIp(
   return normalize(remoteAddress ?? '')
 }
 
+/**
+ * 对 SSE 响应立即刷出响应头并关闭 Nagle 算法。
+ *
+ * ## 为什么
+ * Node 的 `Readable.fromWeb(body).pipe(res)` 要等**第一块数据**到达才真正写出响应头。
+ * 而模型在「长思考」阶段可能十几秒都没有任何数据帧：客户端 / 反代 / 本地代理
+ * 在这段时间里看不到任何响应头与字节，容易触发各自的空闲/响应头超时。
+ *
+ * 先 `flushHeaders()` 把 `200 + text/event-stream` 立刻发出去，再配合
+ * `streamResponse` 的空闲 `: keepalive` 注释帧，保证等待期间连接上持续有字节。
+ */
+export function prepareSseResponse(res: http.ServerResponse, headers: Headers): void {
+  const contentType = headers.get('content-type') ?? ''
+  if (!contentType.toLowerCase().includes('text/event-stream')) return
+  try {
+    res.socket?.setNoDelay(true)
+  } catch {
+    // 某些测试桩/已关闭 socket 上忽略
+  }
+  res.flushHeaders()
+}
+
 /** 严格解析 `PORT`：只接受 1..65535 的纯十进制整数，非法即报错退出。 */
 function strictPort(raw: string | undefined): number {
   const t = (raw ?? '').trim()
@@ -303,14 +323,7 @@ export function startServer(options: ServerOptions = {}) {
   const runtime = createNodeRuntime(options.databasePath)
   const { env, db, taskRunnerNamespace } = runtime
 
-  // 0. 注入零依赖 Node HTTP CONNECT 代理钩子并加载 Croli 多 VPS 出口池
-  setProxyFetchHandler(nodeProxyFetch)
-  const egressNodes = configureCroliEgressPool(env.CROLI_EGRESS_PROXIES)
-  if (egressNodes.length > 0) {
-    console.log(
-      `🌐 [CroliEgress] 已加载 ${egressNodes.length} 个固定分流出口：${egressNodes.map((n) => n.label).join(' / ')}`,
-    )
-  }
+  // 0. 启动前准备（旧 Croli 多出口池已随 v2.3.0 移除，不再注入代理钩子）
 
   // 1. 恢复因重启中断的后台任务
   try {
@@ -331,9 +344,17 @@ export function startServer(options: ServerOptions = {}) {
     const fullUrl = `${proto}://${reqHost}${req.url || '/'}`
 
     const abortCtrl = new AbortController()
-    req.on('aborted', () => abortCtrl.abort())
+    req.on('aborted', () => {
+      if (!abortCtrl.signal.aborted) {
+        console.warn(`[http] 下游连接中断（req.aborted）：${req.method} ${(req.url || '/').split('?')[0]}`)
+      }
+      abortCtrl.abort()
+    })
     res.on('close', () => {
       if (!res.writableEnded) {
+        if (!abortCtrl.signal.aborted) {
+          console.warn(`[http] 下游连接中断（res.close，writableEnded=false）：${req.method} ${(req.url || '/').split('?')[0]}`)
+        }
         abortCtrl.abort()
       }
     })
@@ -392,6 +413,9 @@ export function startServer(options: ServerOptions = {}) {
           res.setHeader('set-cookie', cookies)
         }
       }
+
+      // SSE 立即刷出响应头（长思考期间可能长时间没有首块数据）
+      prepareSseResponse(res, response.headers)
 
       const pathname = (req.url || '/').split('?')[0] ?? '/'
       if (

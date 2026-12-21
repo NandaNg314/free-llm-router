@@ -376,7 +376,7 @@ function creditTier(account: AccountState): number {
 }
 
 function isHealthyCandidate(account: AccountState, now: number): boolean {
-  if (account.disabled) return false
+  if (account.disabled || account.needsRelogin === true) return false
   const raw = account as unknown as Record<string, unknown>
   const deadlines = [
     account.until,

@@ -263,7 +263,7 @@ const ACTIONS: Record<string, ActionHandler> = {
     )
     if (r.ok) {
       await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(ctx.realm))
-        .noteCheckinDone(ctx.uid, ctx.now)
+        .noteIntlChatDone(ctx.uid, ctx.now)
         .catch(() => {})
     }
     return { ok: r.ok, detail: r.conversationId === '' ? r.detail : `${r.detail}（会话 ${r.conversationId}）` }

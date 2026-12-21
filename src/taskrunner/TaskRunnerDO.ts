@@ -309,7 +309,9 @@ export class TaskRunnerDO extends DurableObject<Env> {
     // 排下一步：用本步声明的 delayMs 表达反风控间隔。
     // ⚠️ 等待期间 DO 应进入 idle；不要在这里 await 一个 sleep（会白烧 CPU 预算）。
     if (!state.finished && state.queue.length > 0) {
-      await this.ctx.storage.setAlarm(now + Math.max(0, step.delayMs))
+      // ⚠️ 用**本步结束时刻**而非进入本步的 `now`：verifyAndClaim（~12s）等长步骤
+      // 结束后 `now + delayMs` 早已是过去时刻，setAlarm 会立即触发，反风控间隔归零。
+      await this.ctx.storage.setAlarm(Date.now() + Math.max(0, step.delayMs))
     }
   }
 

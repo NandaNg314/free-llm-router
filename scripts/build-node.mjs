@@ -28,6 +28,7 @@ try {
       '.html': 'text',
       '.css.txt': 'text',
       '.js.txt': 'text',
+      '.svg.txt': 'text',
       '.wasm': 'binary',
     },
     banner: {

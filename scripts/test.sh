@@ -25,6 +25,7 @@ for f in tests/*.test.ts; do
     --bundle --format=esm --platform=node --target=node22 \
     --alias:cloudflare:workers=./src/server/cf-shim.ts \
     --loader:.html=text --loader:.css.txt=text --loader:.js.txt=text \
+    --loader:.svg.txt=text \
     --loader:.wasm=binary \
     --outfile="$OUT/$name.test.mjs" --log-level=warning
 done

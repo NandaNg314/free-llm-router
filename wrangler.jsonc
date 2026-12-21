@@ -114,7 +114,7 @@
   //（见 src/panel/index.ts 的说明）。不用 Workers Static Assets：面板必须挂在 /panel/* 下
   // 并统一加安全头 —— Text import 更直接，部署时也不需要装前端依赖。
   "rules": [
-    { "type": "Text", "fallthrough": true, "globs": ["src/panel/**/*.js.txt", "src/panel/**/*.css.txt"] }
+    { "type": "Text", "fallthrough": true, "globs": ["src/panel/**/*.js.txt", "src/panel/**/*.css.txt", "src/panel/**/*.svg.txt"] }
   ],
 
   "vars": {

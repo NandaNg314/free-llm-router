@@ -1718,7 +1718,8 @@ function readClaimCode(body: Record<string, unknown>): number {
   const raw = body.code
   if (typeof raw === 'number' && Number.isFinite(raw)) return raw
   if (typeof raw === 'string' && /^-?\d+$/.test(raw.trim())) return Number(raw.trim())
-  return raw === undefined ? 0 : -1
+  // 缺 code 不等于成功：必须显式 code===0 才认成功（否则网关错误页/空对象会被误判成功）
+  return -1
 }
 
 /**

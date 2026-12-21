@@ -1138,7 +1138,7 @@ test('loomy：对齐 deepseek-v4.1-flash-1214 wire id 并过滤已下线模型�
 
 // ─────────────────── 7. Canonical Models 聚合归并验证 ───────────────────
 
-test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型（含 doubaowork / croli）', () => {
+test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型（含 doubaowork）', () => {
   assert.equal(Object.hasOwn(CANONICAL_NAMES, 'hy3'), false)
   assert.equal(Object.hasOwn(CANONICAL_NAMES, 'hy3-x'), false)
 
@@ -1153,7 +1153,6 @@ test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型�
     ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash'],
     ['qodercn', 'dfmodel', 'DeepSeek-Flash'],
     ['doubaowork', 'deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash'],
-    ['croli', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'],
   ] as const) {
     assert.equal(canonicalKeyFor(provider, id, name)?.key, 'deepseek-v4-1-flash', `${provider}:${id}`)
   }
@@ -1162,17 +1161,14 @@ test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型�
   assert.equal(canonicalKeyFor('zcode', 'GLM-5.4', 'GLM-5.4')?.key, 'glm-5-4')
   assert.equal(canonicalKeyFor('raccoon', 'sn-glm-5-4', 'GLM-5.4')?.key, 'glm-5-4')
   assert.equal(canonicalKeyFor('doubaowork', 'glm-5.4', 'GLM-5.4')?.key, 'glm-5-4')
-  assert.equal(canonicalKeyFor('croli', 'glm-5.4', 'GLM-5.4')?.key, 'glm-5-4')
 
   assert.equal(canonicalKeyFor('raccoon', 'sn-kimi-k3-1-pro', 'Kimi K3.1 Pro')?.key, 'kimi-k3-1-pro')
   assert.equal(canonicalKeyFor('doubaowork', 'kimi-k3.1-pro', 'Kimi K3.1 Pro')?.key, 'kimi-k3-1-pro')
-  assert.equal(canonicalKeyFor('croli', 'kimi-k3', 'Kimi K3')?.key, 'kimi-k3')
 
   assert.equal(canonicalKeyFor('cline', 'cline-free/minimax-m3.1-flash', 'MiniMax M3.1 Flash')?.key, 'minimax-m3-1-flash')
   assert.equal(canonicalKeyFor('minimax', 'MiniMax-M3.1-Flash-Preview', 'MiniMax M3.1 Flash Preview')?.key, 'minimax-m3-1-flash')
   assert.equal(canonicalKeyFor('opencode', 'minimax-m3.1-flash-free', 'MiniMax M3.1 Flash Free')?.key, 'minimax-m3-1-flash')
   assert.equal(canonicalKeyFor('doubaowork', 'minimax-m3.1-flash', 'MiniMax M3.1 Flash')?.key, 'minimax-m3-1-flash')
-  assert.equal(canonicalKeyFor('croli', 'minimax-m3.1-flash', 'MiniMax M3.1 Flash')?.key, 'minimax-m3-1-flash')
 
   // 裸名别名映射
   assert.equal(aggregateAliasForBareModel('GLM-5.4'), 'glm-5-4')
@@ -1275,7 +1271,7 @@ test('🔴 raccoon：IAM 扫码轮询识别 pending / logging / AUTH_QRCODE_EXPI
   assert.equal(enriched.extras['orgCode'], 'org-1')
 })
 
-test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同日去重自动签到并回写余额，纯 csk_ 静默跳过', async () => {
+test('🔴 cron 默认自动签到：商汤 Raccoon 按 UTC+8 同日去重自动签到并回写余额', async () => {
   const { runScheduledProviderCheckins } = await import('../src/index.ts')
   const { cstDay } = await import('../src/upstream/travel.ts')
   resetRaccoonIamConfirmCacheForTest()
@@ -1284,29 +1280,10 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
   const today = cstDay(now)
   const expSec = Math.floor(now / 1000) + 86400
   const raccoonJwt = makeUnsignedJwt({ sub: 'rc-cron-1', exp: expSec })
-  const croliJwt = makeUnsignedJwt({ sub: 'user_croli_cron', exp: expSec })
 
   const creds = new Map<string, unknown>([
     ['raccoon:rc1', raccoonProvider.parseCredential({ access_token: raccoonJwt, user_id: 'rc1' })],
     ['raccoon:rc_done', raccoonProvider.parseCredential({ access_token: raccoonJwt, user_id: 'rc_done' })],
-    ['croli:cr1', {
-      provider: 'croli',
-      uid: 'cr1',
-      accessToken: croliJwt,
-      refreshToken: 'rt_1',
-      expiresAt: expSec * 1000,
-      nickname: 'Croli Cron',
-      extras: { clerkJwt: croliJwt },
-    }],
-    ['croli:cr_csk_only', {
-      provider: 'croli',
-      uid: 'cr_csk_only',
-      accessToken: 'csk_pure_gateway_key_123456',
-      refreshToken: '',
-      expiresAt: 0,
-      nickname: 'Croli CSK Only',
-      extras: { gatewayKey: 'csk_pure_gateway_key_123456' },
-    }],
   ])
 
   const checkedUids: string[] = []
@@ -1326,12 +1303,8 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
     { uid: 'buddy-u1', provider: 'buddy', realm: 'cn', disabled: false, lastCheckinDay: '' },
     { uid: 'raccoon:rc1', provider: 'raccoon', realm: 'cn', disabled: false, lastCheckinDay: '' },
     { uid: 'raccoon:rc_done', provider: 'raccoon', realm: 'cn', disabled: false, lastCheckinDay: today },
-    { uid: 'croli:cr1', provider: 'croli', realm: 'cn', disabled: false, lastCheckinDay: '' },
-    { uid: 'croli:cr_csk_only', provider: 'croli', realm: 'cn', disabled: false, lastCheckinDay: '' },
   ]
 
-  let croliCheckedIn = false
-  let croliEventReported = false
   const hitUrls: string[] = []
   await withMockFetch((async (input: RequestInfo | URL) => {
     const url = String(input)
@@ -1346,40 +1319,6 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
     if (url.includes('/api/web/points/v1/balance')) {
       return jsonResponse({ code: 0, data: { available_points: 3300, daily_points: 300 } })
     }
-    // Croli 签到（+100）+ 首聊奖励（+200）+ 余额
-    if (url.includes('/credits/v1/ops/home')) {
-      return jsonResponse({
-        data: {
-          enabled: true,
-          programs: [{
-            status: 'active',
-            tasks: [
-              { id: 't-checkin', key: 'daily-checkin', status: croliCheckedIn ? 'claimed' : 'available' },
-              {
-                id: 't-chat',
-                key: 'daily-first-chat',
-                periodKey: today,
-                status: croliEventReported ? 'claimable' : 'available',
-                milestones: [{ index: 0, status: croliEventReported ? 'claimable' : 'pending' }],
-              },
-            ],
-          }],
-        },
-      })
-    }
-    if (url.includes('/credits/v1/ops/checkin')) {
-      croliCheckedIn = true
-      return jsonResponse({ data: { creditsAwarded: 100 } })
-    }
-    if (url.includes('/credits/v1/ops/events')) {
-      throw new Error('v2.2.0 防风控：签到流程严禁伪造上报 ops/events')
-    }
-    if (url.includes('/credits/v1/ops/tasks/t-chat/claim')) {
-      return jsonResponse({ data: { creditsAwarded: 200 } })
-    }
-    if (url.includes('/credits/v1/account/balance')) {
-      return jsonResponse({ balance: 1300 })
-    }
     return jsonResponse({ code: 0, data: {} })
   }) as unknown as typeof fetch, async () => {
     const summary = await runScheduledProviderCheckins(
@@ -1388,18 +1327,12 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
       fakeAccounts as never,
       fakePool as never,
     )
-    assert.equal(summary.checked, 2, '商汤 rc1 与 Croli cr1 均应自动完成签到')
-    assert.equal(summary.skipped, 2, '今日已签的 rc_done 与纯 csk_ 应静默跳过')
+    assert.equal(summary.checked, 1, '商汤 rc1 应自动完成签到')
+    assert.equal(summary.skipped, 1, '今日已签的 rc_done 应静默跳过')
     assert.equal(summary.failed, 0)
   })
 
-  assert.deepEqual(checkedUids, ['raccoon:rc1', 'croli:cr1'])
-  assert.deepEqual(balancedUids, [
-    { uid: 'raccoon:rc1', credits: 3300 },
-    { uid: 'croli:cr1', credits: 1300 },
-  ])
+  assert.deepEqual(checkedUids, ['raccoon:rc1'])
+  assert.deepEqual(balancedUids, [{ uid: 'raccoon:rc1', credits: 3300 }])
   assert.ok(hitUrls.some((u) => u.includes('/api/web/office/v3/setting_info')))
-  assert.ok(hitUrls.some((u) => u.includes('/credits/v1/ops/checkin')))
-  assert.ok(!hitUrls.some((u) => u.includes('/credits/v1/ops/events')), 'v2.2.0 防风控：签到流程严禁伪造 ops/events')
-  assert.ok(!hitUrls.some((u) => u.includes('/credits/v1/ops/tasks/t-chat/claim')), '未达标（available）首聊任务不得伪造领取')
 })

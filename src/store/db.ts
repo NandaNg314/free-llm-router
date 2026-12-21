@@ -607,11 +607,23 @@ export function insertRequestLog(
   )
 
   const cap = Number.isFinite(maxRows) ? Math.max(0, Math.trunc(maxRows)) : 10_000
+  // 进程内按 SqlStorage 实例 + realm 缓存行数，避免每次写日志都做一次 COUNT(*) 扫描；
+  // 首次未知时 COUNT 一次初始化，裁剪/清空时同步回写缓存。
+  let counts = requestLogCountCache.get(sql)
+  if (counts === undefined) {
+    counts = new Map<string, number>()
+    requestLogCountCache.set(sql, counts)
+  }
   if (cap === 0) {
     sql.exec('DELETE FROM request_logs WHERE realm = ?', realm)
+    counts.set(realm, 0)
   } else {
-    const total =
-      firstRow(sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM request_logs WHERE realm = ?', realm))?.n ?? 0
+    let total = counts.get(realm)
+    if (total === undefined) {
+      total = firstRow(sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM request_logs WHERE realm = ?', realm))?.n ?? 0
+    } else {
+      total += 1
+    }
     if (total > cap) {
       const excess = total - cap
       sql.exec(
@@ -625,11 +637,15 @@ export function insertRequestLog(
         realm,
         excess,
       )
+      total = cap
     }
+    counts.set(realm, total)
   }
 
   return id
 }
+
+const requestLogCountCache = new WeakMap<object, Map<string, number>>()
 
 /**
  * 多维参数化分页查询请求日志（全走 `?` 绑定防 SQL 注入）。
@@ -774,6 +790,7 @@ export function queryRequestLogs(
 /** 清空指定 `realm` 的请求日志（不影响其他 `realm`）。 */
 export function clearRequestLogs(sql: SqlStorage, realm: string): void {
   sql.exec('DELETE FROM request_logs WHERE realm = ?', realm)
+  requestLogCountCache.get(sql)?.set(realm, 0)
 }
 
 // ─────────────────────────── 积分快照与账本统计 ───────────────────────────
