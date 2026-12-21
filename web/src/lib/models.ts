@@ -88,13 +88,29 @@ export interface ProbeResult {
   at: number
 }
 
-const KEY = 'model_probe_cache'
+/**
+ * 检测结果缓存按**应用版本**隔离 + 24h 过期。
+ *
+ * ⚠️ 曾用固定 key `model_probe_cache` 且永不过期：服务端修复（如 MiniMax 签到
+ * 入账 / 402 分类）后，面板仍会显示旧版本缓存的「不可用」，让用户误以为
+ * 模型依然不支持。换版本即自动失效，旧 key 顺带清理。
+ */
+const PROBE_TTL_MS = 24 * 60 * 60 * 1000
+const LEGACY_KEY = 'model_probe_cache'
+const KEY = `model_probe_cache_${__APP_VERSION__}`
 let cache: Record<string, ProbeResult> = read()
 const subs = new Set<() => void>()
 
 function read(): Record<string, ProbeResult> {
   try {
-    return JSON.parse(localStorage.getItem(KEY) || '{}')
+    localStorage.removeItem(LEGACY_KEY)
+    const raw = JSON.parse(localStorage.getItem(KEY) || '{}') as Record<string, ProbeResult>
+    const now = Date.now()
+    const fresh: Record<string, ProbeResult> = {}
+    for (const [id, v] of Object.entries(raw)) {
+      if (v && typeof v.at === 'number' && now - v.at < PROBE_TTL_MS) fresh[id] = v
+    }
+    return fresh
   } catch {
     return {}
   }
