@@ -120,7 +120,7 @@ export const EXCLUDED_ALIASES: ReadonlySet<string> = new Set([
  * | 渠道 | 原始 realId | 不经补丁会得到的键 | 原因 |
  * |---|---|---|---|
  * | `lobsterai` | `deepseek-flash` | `deepseek-flash` | 与 id 无字面关系，实际就是 V4.1-Flash |
- * | `raccoon` | `sn-deepseek-v4-1-flash-1017` | `deepseek-v4-1-flash-1017` | 末尾 `-1017` 是**渠道版本号** |
+ * | `raccoon` | `sn-deepseek-v4-1-flash-1017` / `-1214` | `deepseek-v4-1-flash-1017` / `-1214` | 末尾 `-1017` / `-1214` 是**渠道版本号** |
  * | `qoder` | `dfmodel` | `deepseek-flash` | 走 name 通道，展示名正是 `DeepSeek-Flash` |
  *
  * ⚠️ `qoder/dfmodel` 的登记依据是**用户要求 + 它的展示名正是 `DeepSeek-Flash`**
@@ -135,10 +135,12 @@ export const EXCLUDED_ALIASES: ReadonlySet<string> = new Set([
 export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   lobsterai: { 'deepseek-flash': 'deepseek-v4-1-flash' },
 
-  // raccoon 的 `sn-*` 与 `-1017` 是渠道前缀/版本号；同时兼容已剥离前缀后的形态
+  // raccoon 的 `sn-*` 与 `-1017` / `-1214` 是渠道前缀/版本号；同时兼容已剥离前缀后的形态
   raccoon: {
     'sn-deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
     'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'sn-deepseek-v4-1-flash-1214': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1214': 'deepseek-v4-1-flash',
     'sn-glm-5-4': 'glm-5-4',
     'sn-kimi-k3': 'kimi-k3',
     'sn-kimi-k3-1-pro': 'kimi-k3-1-pro',
@@ -151,10 +153,12 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
   qoder: { dfmodel: 'deepseek-v4-1-flash' },
   qodercn: { dfmodel: 'deepseek-v4-1-flash' },
 
-  // CodeArts 与 Loomy 均已对齐日期后缀 wire id（Loomy 于 2026-12-18 迁至 -1214），显式归并到 `deepseek-v4-1-flash`
+  // CodeArts 与 Loomy 均已对齐日期后缀 wire id（含 -1017 / -1214），显式归并到 `deepseek-v4-1-flash`
   codearts: {
     'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
     'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4.1-flash-1214': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1214': 'deepseek-v4-1-flash',
   },
   loomy: {
     'deepseek-v4.1-flash-1214': 'deepseek-v4-1-flash',
@@ -189,11 +193,13 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
     'glm-5-4': 'glm-5-4',
   },
 
-  // ModelScope 在役版本带渠道日期后缀（如 `-1017` / `-0813`），显式归并到通用规范键，
+  // ModelScope 在役版本带渠道日期后缀（如 `-1017` / `-1214` / `-0813`），显式归并到通用规范键，
   // 使 `aggregate/deepseek-v4-1-flash` 等聚合路由自动纳入魔搭免费池。
   modelscope: {
     'deepseek-ai/DeepSeek-V4.1-Flash-1017': 'deepseek-v4-1-flash',
     'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-ai/DeepSeek-V4.1-Flash-1214': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1214': 'deepseek-v4-1-flash',
     'deepseek-ai/DeepSeek-V4-Pro-0813': 'deepseek-v4-pro',
     'deepseek-v4-pro-0813': 'deepseek-v4-pro',
   },
@@ -202,6 +208,8 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
   doubaowork: {
     'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
     'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4.1-flash-1214': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1214': 'deepseek-v4-1-flash',
     'deepseek-v4.1-flash': 'deepseek-v4-1-flash',
     'glm-5.4': 'glm-5-4',
     'glm-5.3-flash': 'glm-5-3-flash',

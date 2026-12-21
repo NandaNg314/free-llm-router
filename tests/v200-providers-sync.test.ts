@@ -1290,11 +1290,15 @@ test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型�
   // DeepSeek V4.1 Flash 全渠道归并
   for (const [provider, id, name] of [
     ['codearts', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1017'],
+    ['codearts', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash'],
     ['loomy', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash'],
     ['raccoon', 'sn-deepseek-v4-1-flash-1017', 'DeepSeek V4.1 Flash'],
+    ['raccoon', 'sn-deepseek-v4-1-flash-1214', 'DeepSeek V4.1 Flash'],
     ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash'],
+    ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214', 'DeepSeek-V4.1-Flash'],
     ['qodercn', 'dfmodel', 'DeepSeek-Flash'],
     ['doubaowork', 'deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash'],
+    ['doubaowork', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash'],
   ] as const) {
     assert.equal(canonicalKeyFor(provider, id, name)?.key, 'deepseek-v4-1-flash', `${provider}:${id}`)
   }
