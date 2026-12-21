@@ -294,18 +294,28 @@ export class ProviderError extends Error {
   readonly httpStatus: number
   /** 是否值得换号重试。 */
   readonly retryable: boolean
+  /**
+   * 可选的错误语义覆盖（如 `model_denied`）。
+   *
+   * 上游用 HTTP 402 表示「该模型需要订阅/购买积分」时，通用分类会当成
+   * `credit_exhausted` 把**整个账号**硬冷却到次日 04:00，导致同账号其它
+   * 可用模型也被锁死；provider 可在确定语义时显式指定 `kind`。
+   */
+  readonly kind?: string
 
   constructor(input: {
     provider: string
     message: string
     httpStatus?: number
     retryable?: boolean
+    kind?: string
   }) {
     super(input.message)
     this.name = 'ProviderError'
     this.provider = input.provider
     this.httpStatus = input.httpStatus ?? 0
     this.retryable = input.retryable ?? false
+    if (input.kind !== undefined) this.kind = input.kind
   }
 }
 

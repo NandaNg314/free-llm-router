@@ -1077,6 +1077,34 @@ test('minimax：签到带官方桌面端 UA/签名，并在 claim 后复核 stat
   assert.equal(claimReq.headers['Content-Type'], 'application/json')
 })
 
+test('minimax：402 insufficient_balance_error 归为模型级 model_denied（不锁整个账号）', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  await withMockFetch((async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/mavis/api/v1/models')) return jsonResponse({ error: 'down' }, 500)
+    if (url.includes('/mavis/api/v1/llm/v1/messages')) {
+      return jsonResponse(
+        { type: 'error', error: { type: 'insufficient_balance_error', message: 'insufficient balance (1008)' } },
+        402,
+      )
+    }
+    return jsonResponse({})
+  }) as unknown as typeof fetch, async () => {
+    await assert.rejects(
+      minimaxProvider.chat!(cred, {
+        model: 'MiniMax-M4',
+        body: { model: 'MiniMax-M4', messages: [{ role: 'user', content: '1' }], max_tokens: 8, stream: false },
+        signal: new AbortController().signal,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof ProviderError)
+        assert.equal(err.kind, 'model_denied')
+        return true
+      },
+    )
+  })
+})
+
 test('minimax：claim 返回成功但状态仍为可领（合成响应）→ 如实抛错，不谎报入账', async () => {
   const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
   await withMockFetch((async (input: RequestInfo | URL, init?: RequestInit) => {

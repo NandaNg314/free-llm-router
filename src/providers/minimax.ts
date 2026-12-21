@@ -1381,11 +1381,23 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
+    /**
+     * ⚠️ MiniMax 的 402 `insufficient_balance_error` 有两种语义：
+     * - 账号真的余额为 0（`credit_exhausted`，账号级硬冷却合理）；
+     * - **该模型需要订阅/购买积分**（实测 `membership.model_display` 里
+     *   `minimax/MiniMax-M4` 与 `minimax/DeepSeek-Flash` 的 `access_state=upgrade`，
+     *   但同账号的 `MiniMax-M3` / `MiniMax-M3.1-Flash` 仍是 `available` 且
+     *   `op_credit_summary.total_remaining_amount = 400`）。
+     * 若按通用 402 归成 `credit_exhausted`，会把整个账号硬冷却到次日 04:00，
+     * 连带把可用模型也锁死。故这里显式归为 `model_denied`（仅模型级冷却）。
+     */
+    const insufficient = res.status === 402 && /insufficient_balance|insufficient balance/i.test(text)
     throw new ProviderError({
       provider: ID,
       httpStatus: res.status,
       message: `MiniMax 对话失败（http=${res.status}）：${anthropicErrorText(text)}`,
       retryable: res.status === 429 || res.status === 402,
+      ...(insufficient ? { kind: 'model_denied' } : {}),
     })
   }
 

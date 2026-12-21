@@ -3268,7 +3268,7 @@ export async function handleProviderChat(input: {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown }
+      const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown; kind?: unknown }
       const peStatus = typeof pe?.httpStatus === 'number' ? pe.httpStatus : 0
 
       // ⚠️ **续期也要在 catch 分支里做**（实测踩到的架构不一致）。
@@ -3429,7 +3429,9 @@ export async function handleProviderChat(input: {
 
       const isProviderErr = error instanceof ProviderError || pe?.name === 'ProviderError'
       if (isProviderErr) {
-        const c = classify(peStatus, message)
+        const c = typeof pe?.kind === 'string' && pe.kind !== ''
+          ? { kind: pe.kind as ErrorKind, msg: message }
+          : classify(peStatus, message)
         // ⚠️ **解析不出业务码时保留 provider 的原文**（实测缺陷）。
         // `classify()` 在没有信封时只会给出 `upstream 403` / `unexpected status 0`
         // 这种合成文案 —— 直接用它会把 ProviderError 里真正的原因（例如
