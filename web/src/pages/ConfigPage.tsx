@@ -25,6 +25,7 @@ import {
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
+import { AggregateOrderCard } from '@/components/AggregateOrderCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -115,6 +116,12 @@ export function ConfigPage() {
         group: 'routing',
         keywords: '路由与调度 选号策略 临期优先 轮询 随机 expiry roundrobin random 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
         render: () => <RoutingCard />,
+      },
+      {
+        id: 'aggregate-order',
+        group: 'routing',
+        keywords: '聚合排序 aggregate 免费优先 1214 1017 候选顺序 优先级 自定义排序 消耗 1亿 token 积分预估',
+        render: () => <AggregateOrderCard />,
       },
       {
         id: 'unified-models',

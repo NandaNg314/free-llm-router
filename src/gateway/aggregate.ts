@@ -50,6 +50,8 @@ export interface AggregateCandidate {
   realId: string
   /** 该渠道的展示名（用于解析倍率）。 */
   realName: string
+  /** 该渠道是否标注为免费（结构化 `isFree === true` / `priceFactor === 0` 或展示名含「免费」）。 */
+  isFree?: boolean
   /** 价格倍率（越小越便宜；`Infinity` = 未知）。 */
   price: number
   /**
@@ -126,6 +128,53 @@ export const AGGREGATE_ALLOWED_KEYS: ReadonlySet<string> = new Set([
  * ⚠️ 顺序必须**稳定**：它决定 `/v1/models` 的排列与「同分候选的先后」，
  * 每次刷新都变会让用户觉得目录在乱跳。
  */
+/**
+ * 从模型 ID 末尾提取 4 位日期版本号（如 `-1214` → `1214`、`-1017` → `1017`；无则返回 `0`）。
+ * 用于同一渠道多日期快照并存时默认优先新版。
+ */
+export function extractDateVersion(realId: string): number {
+  if (typeof realId !== 'string') return 0
+  const m = /-(\d{4})$/.exec(realId.trim())
+  if (m === null || m[1] === undefined) return 0
+  const n = Number(m[1])
+  return Number.isFinite(n) ? n : 0
+}
+
+/**
+ * 清洗面板传入的 `aggregatePriority`（规范键 → 自定义 `provider/model` 排序数组）。
+ * 最多 20 个合法规范键，每键最多 32 项（大小写不敏感去重，每项须含 `/` 且 ≤ 120 字符）。
+ */
+export function sanitizeAggregatePriority(raw: unknown): Record<string, string[]> {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, string[]> = {}
+  const keyRe = /^[a-z0-9][a-z0-9-]{0,63}$/
+  let keyCount = 0
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (keyCount >= 20) break
+    const key = k.trim().toLowerCase()
+    if (!keyRe.test(key) || !Array.isArray(v)) continue
+    const seen = new Set<string>()
+    const list: string[] = []
+    for (const item of v) {
+      if (list.length >= 32) break
+      if (typeof item !== 'string') continue
+      const trimmed = item.trim()
+      if (trimmed.length === 0 || trimmed.length > 120) continue
+      const slash = trimmed.indexOf('/')
+      if (slash <= 0 || slash >= trimmed.length - 1) continue
+      const lower = trimmed.toLowerCase()
+      if (seen.has(lower)) continue
+      seen.add(lower)
+      list.push(trimmed)
+    }
+    if (list.length > 0) {
+      out[key] = list
+      keyCount += 1
+    }
+  }
+  return out
+}
+
 export function buildVirtualModels(catalogs: readonly ProviderCatalog[]): VirtualModel[] {
   const groups = new Map<string, AggregateCandidate[]>()
   for (const cat of catalogs) {
@@ -135,12 +184,27 @@ export function buildVirtualModels(catalogs: readonly ProviderCatalog[]): Virtua
       const name = typeof m.name === 'string' && m.name.length > 0 ? m.name : m.id
       const hit = canonicalKeyFor(cat.provider, m.id, name)
       if (hit === undefined) continue
+      // 优先读取上游结构化免费与倍率字段，缺失时再回落展示名解析
+      const hasFiniteFactor =
+        typeof m.priceFactor === 'number' && Number.isFinite(m.priceFactor) && m.priceFactor >= 0
+      let isFree = false
+      let price: number
+      if (m.isFree === true || m.priceFactor === 0) {
+        isFree = true
+        price = 0
+      } else if (hasFiniteFactor) {
+        price = m.priceFactor as number
+      } else {
+        price = priceFactorFromName(name)
+        isFree = price === 0
+      }
       const list = groups.get(hit.key) ?? []
       list.push({
         provider: cat.provider,
         realId: m.id,
         realName: name,
-        price: priceFactorFromName(name),
+        isFree,
+        price,
         // ⚠️ 直接取上游的 `ProviderModel.supportsImage`（逐模型、上游真实下发），
         // 不做任何推断 —— 本项目已多次吃过「按同族推断能力」的亏。
         supportsImage: m.supportsImage === true,
@@ -155,9 +219,13 @@ export function buildVirtualModels(catalogs: readonly ProviderCatalog[]): Virtua
     // 放在这里而不是更早：早于分组的话，「某个键的候选」会被拆散，
     // 反而不好理解。这里整组丢弃，语义最清楚。
     if (!AGGREGATE_ALLOWED_KEYS.has(key)) continue
-    candidates.sort((a, b) => (a.provider === b.provider
-      ? a.realId.localeCompare(b.realId)
-      : a.provider.localeCompare(b.provider)))
+    candidates.sort((a, b) => {
+      if (a.provider !== b.provider) return a.provider.localeCompare(b.provider)
+      const va = extractDateVersion(a.realId)
+      const vb = extractDateVersion(b.realId)
+      if (va !== vb) return vb - va
+      return a.realId.localeCompare(b.realId)
+    })
     out.push({
       key,
       name: canonicalDisplayName(key),
@@ -223,14 +291,57 @@ export const EXPIRY_NEVER = Number.POSITIVE_INFINITY
  * 「查不到额度」与「额度长期有效」是两件完全不同的事，
  * 前者我们**不知道**能不能用，让它参与排序等于把流量发给一个未知状态的渠道。
  */
+export interface RankCandidatesOptions {
+  /** 是否严格优先调用免费模型（`isFree === true` 或 `price === 0` 排在付费之前）。 */
+  preferFree?: boolean
+  /** 用户自定义排序（元素格式 `provider/model`，大小写不敏感；表内按序排最前，未列名者按默认规则追加）。 */
+  customOrder?: readonly string[]
+}
+
 export function rankCandidates(
   candidates: readonly AggregateCandidate[],
   expiryOf: (c: AggregateCandidate) => number,
+  options?: RankCandidatesOptions,
 ): AggregateCandidate[] {
+  const preferFree = options?.preferFree === true
+  const customList = options?.customOrder
+  const orderMap = new Map<string, number>()
+  if (Array.isArray(customList) && customList.length > 0) {
+    customList.forEach((raw, idx) => {
+      if (typeof raw !== 'string') return
+      const key = raw.trim().toLowerCase()
+      if (key.length > 0 && !orderMap.has(key)) orderMap.set(key, idx)
+    })
+  }
+
+  const isFreeCandidate = (c: AggregateCandidate): boolean => c.isFree === true || c.price === 0
+
   return candidates
     .map((c) => ({ c, expiry: expiryOf(c) }))
     .filter((x) => x.expiry !== EXPIRY_UNUSABLE)
-    .sort((a, b) => (a.expiry === b.expiry ? a.c.price - b.c.price : a.expiry - b.expiry))
+    .sort((a, b) => {
+      if (orderMap.size > 0) {
+        const ia = orderMap.get(`${a.c.provider}/${a.c.realId}`.toLowerCase())
+        const ib = orderMap.get(`${b.c.provider}/${b.c.realId}`.toLowerCase())
+        if (ia !== undefined && ib !== undefined) return ia - ib
+        if (ia !== undefined) return -1
+        if (ib !== undefined) return 1
+      }
+      if (preferFree) {
+        const fa = isFreeCandidate(a.c)
+        const fb = isFreeCandidate(b.c)
+        if (fa !== fb) return fa ? -1 : 1
+      }
+      if (a.expiry !== b.expiry) return a.expiry - b.expiry
+      const va = extractDateVersion(a.c.realId)
+      const vb = extractDateVersion(b.c.realId)
+      // 同厂商同到期均付费且存在不同日期版本时（如 -1214 vs -1017），优先新版
+      if (a.c.provider === b.c.provider && !isFreeCandidate(a.c) && !isFreeCandidate(b.c) && va !== vb) {
+        return vb - va
+      }
+      if (a.c.price !== b.c.price) return a.c.price - b.c.price
+      return vb - va
+    })
     .map((x) => x.c)
 }
 

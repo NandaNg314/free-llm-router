@@ -1048,3 +1048,117 @@ export function queryModelCreditRates(
     }
   })
 }
+
+/** 基于 `credit_snapshots` 相邻扣分窗口与单一模型 `request_logs` 反算出的真实烧分速率。 */
+export interface ModelCostRateStat {
+  provider: string
+  model: string
+  windows: number
+  requests: number
+  totalTokens: number
+  deltaCredits: number
+  creditsPer100M: number
+}
+
+/**
+ * 从近 `days` 天的 `credit_snapshots` 与 `request_logs` 交叉统计单模型真实扣分速率：
+ * 仅采纳 `prev.credits - curr.credits > 0` 且窗口内只调用过单一模型（总 Token ≥ 1000）的样本，
+ * 以排除签到加分与多模型混跑干扰。表缺失或异常时安全返回 `[]`。
+ */
+export function queryModelCostRates(
+  sql: SqlStorage,
+  realm: string,
+  now: number,
+  days = 30,
+): ModelCostRateStat[] {
+  try {
+    const safeDays = Number.isFinite(days) && days > 0 ? Math.min(Math.trunc(days), 90) : 30
+    const since = Math.trunc(now - safeDays * 24 * 3600 * 1000)
+    const uids = sql
+      .exec<{ uid: string; provider: string }>(
+        `SELECT DISTINCT uid, provider
+         FROM credit_snapshots
+         WHERE realm = ? AND at >= ?`,
+        realm,
+        since,
+      )
+      .toArray()
+
+    const agg = new Map<
+      string,
+      { provider: string; model: string; windows: number; requests: number; totalTokens: number; deltaCredits: number }
+    >()
+
+    for (const { uid, provider } of uids) {
+      const snaps = sql
+        .exec<{ credits: number; at: number }>(
+          `SELECT credits, at
+           FROM credit_snapshots
+           WHERE realm = ? AND uid = ? AND at >= ?
+           ORDER BY at ASC, id ASC`,
+          realm,
+          uid,
+          since,
+        )
+        .toArray()
+
+      for (let i = 1; i < snaps.length; i += 1) {
+        const prev = snaps[i - 1]!
+        const curr = snaps[i]!
+        const delta = prev.credits - curr.credits
+        if (!Number.isFinite(delta) || delta <= 0) continue
+
+        const reqs = sql
+          .exec<{ model: string; n: number; in_tok: number | null; out_tok: number | null }>(
+            `SELECT model, COUNT(*) AS n, SUM(COALESCE(input_tokens, 0)) AS in_tok, SUM(COALESCE(output_tokens, 0)) AS out_tok
+             FROM request_logs
+             WHERE realm = ? AND uid = ? AND time > ? AND time <= ? AND status >= 200 AND status < 300
+             GROUP BY model`,
+            realm,
+            uid,
+            prev.at,
+            curr.at,
+          )
+          .toArray()
+
+        if (reqs.length !== 1) continue
+        const row = reqs[0]!
+        const tot = (Number(row.in_tok) || 0) + (Number(row.out_tok) || 0)
+        if (tot < 1000) continue
+
+        const prov = provider || (row.model.includes('/') ? row.model.slice(0, row.model.indexOf('/')) : 'buddy')
+        const key = `${prov}|${row.model}`
+        const cur = agg.get(key) ?? {
+          provider: prov,
+          model: row.model,
+          windows: 0,
+          requests: 0,
+          totalTokens: 0,
+          deltaCredits: 0,
+        }
+        cur.windows += 1
+        cur.requests += Number(row.n) || 0
+        cur.totalTokens += tot
+        cur.deltaCredits += delta
+        agg.set(key, cur)
+      }
+    }
+
+    const out: ModelCostRateStat[] = []
+    for (const v of agg.values()) {
+      const creditsPer100M = v.totalTokens > 0 ? roundCredit((v.deltaCredits / v.totalTokens) * 100_000_000) : 0
+      out.push({
+        provider: v.provider,
+        model: v.model,
+        windows: v.windows,
+        requests: v.requests,
+        totalTokens: v.totalTokens,
+        deltaCredits: roundCredit(v.deltaCredits),
+        creditsPer100M,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}

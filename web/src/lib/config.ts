@@ -18,6 +18,32 @@ export interface RoutingConfig {
   cnTaskJitter?: boolean
   modelFallbackEnabled?: boolean
   modelFallbackMap?: Record<string, string[]>
+  aggregatePreferFree?: boolean
+  aggregatePriority?: Record<string, string[]>
+}
+
+export interface AggregateCandidateInfo {
+  provider: string
+  realId: string
+  realName: string
+  isFree: boolean
+  /** -1 表示上游未标注倍率 */
+  price: number
+  supportsImage: boolean
+  disabled: boolean
+}
+
+export interface AggregateOverviewModel {
+  key: string
+  name: string
+  candidates: AggregateCandidateInfo[]
+}
+
+export interface AggregateOverview {
+  ok: boolean
+  preferFree: boolean
+  priority: Record<string, string[]>
+  models: AggregateOverviewModel[]
 }
 
 export interface UnifiedModelRule {
@@ -88,11 +114,22 @@ export function useSaveRouting() {
     mutationFn: (v) => api<{ config: RoutingConfig }>('/admin/config/routing', { json: v }).then((r) => r.config),
     onSuccess: (cfg) => {
       qc.setQueryData(['routing'], cfg)
+      qc.invalidateQueries({ queryKey: ['aggregate-overview'] })
+      qc.invalidateQueries({ queryKey: ['models'] })
       toast.success('路由与调度配置已保存', {
         description: '国内版和国际版分片都已生效。',
       })
     },
     onError: (e) => toast.error('保存失败', { description: e.message }),
+  })
+}
+
+export function useAggregateOverview(enabled = true) {
+  return useQuery({
+    queryKey: ['aggregate-overview'],
+    enabled,
+    queryFn: () => api<AggregateOverview>('/admin/models/aggregate'),
+    staleTime: 60_000,
   })
 }
 

@@ -197,3 +197,174 @@ export function priceOf(m: GatewayModel, probe?: ProbeResult): { label: string; 
 }
 
 export const isFreeModel = (m: GatewayModel, probe?: ProbeResult) => priceOf(m, probe)?.label === '免费'
+
+// ── 每模型 1 亿 Token 消耗预估（账本实测校准 + 倍率推算） ──
+
+export interface ModelCostRateStat {
+  windows: number
+  requests: number
+  totalTokens: number
+  deltaCredits: number
+  creditsPer100M: number
+}
+
+export interface ModelCostEstimatesResp {
+  ok: boolean
+  windowDays: number
+  models: Record<string, ModelCostRateStat>
+}
+
+export function useModelCostEstimates(enabled = true) {
+  return useQuery({
+    queryKey: ['model-cost-estimates'],
+    enabled,
+    queryFn: () => api<ModelCostEstimatesResp>('/admin/models/cost-estimates').catch(() => undefined),
+    staleTime: 120_000,
+  })
+}
+
+export interface Per100MEstimateDisplay {
+  label: string
+  sublabel?: string
+  tone: 'success' | 'neutral' | 'warning'
+  source: 'free' | 'measured' | 'calibrated' | 'reference'
+  credits: number
+  title: string
+}
+
+const REFERENCE_UNIT_RATE_BY_PROVIDER: Record<string, { rate: number; note: string }> = {
+  buddy: {
+    rate: 28_000,
+    note: '按冷请求参考基准推算（高缓存 Agent 场景通常低至约 1/10），跑出真实扣分样本后自动校准',
+  },
+  workbuddy: {
+    rate: 28_000,
+    note: '按冷请求参考基准推算（高缓存 Agent 场景通常低至约 1/10），跑出真实扣分样本后自动校准',
+  },
+  raccoon: {
+    rate: 10_000,
+    note: '按商汤参考基准推算，跑出真实扣分样本后自动校准',
+  },
+}
+const GENERIC_REFERENCE_UNIT_RATE = 10_000
+const MIN_MEASURED_TOKENS = 50_000
+
+/** 从全部模型与实测样本反算每个厂商 `x1.0` 倍率下每 1 亿 Token 的实测基准。 */
+export function buildProviderUnitRates(
+  allModels: readonly GatewayModel[],
+  costStats: Record<string, ModelCostRateStat> | undefined,
+): Map<string, number> {
+  const out = new Map<string, number>()
+  if (!costStats) return out
+  const factorByModel = new Map<string, number>()
+  for (const m of allModels) {
+    if (typeof m.priceFactor === 'number' && Number.isFinite(m.priceFactor) && m.priceFactor > 0) {
+      factorByModel.set(`${m.owned_by}|${m.id}`, m.priceFactor)
+    }
+  }
+  const acc = new Map<string, { weightedCredit: number; tokens: number }>()
+  for (const [k, stat] of Object.entries(costStats)) {
+    if (!stat || stat.totalTokens < MIN_MEASURED_TOKENS || stat.deltaCredits <= 0) continue
+    const factor = factorByModel.get(k)
+    if (factor === undefined || factor <= 0) continue
+    const prov = k.slice(0, k.indexOf('|'))
+    const cur = acc.get(prov) ?? { weightedCredit: 0, tokens: 0 }
+    cur.weightedCredit += stat.deltaCredits / factor
+    cur.tokens += stat.totalTokens
+    acc.set(prov, cur)
+  }
+  for (const [prov, v] of acc.entries()) {
+    if (v.tokens > 0) out.set(prov, (v.weightedCredit / v.tokens) * 100_000_000)
+  }
+  return out
+}
+
+export function formatCreditsCompact(credits: number): string {
+  if (credits <= 0) return '0 积分'
+  if (credits >= 100_000) return `~${(credits / 10_000).toFixed(1)}万 分`
+  if (credits >= 10_000) return `~${(credits / 10_000).toFixed(2)}万 分`
+  if (credits >= 100) return `~${Math.round(credits).toLocaleString('zh-CN')} 分`
+  return `~${credits.toFixed(1)} 分`
+}
+
+/** 计算单模型消耗 1 亿 Token 的预估积分展示数据。 */
+export function estimatePer100M(
+  input: {
+    provider: string
+    modelId: string
+    isFree?: boolean
+    priceFactor?: number
+  },
+  probe: ProbeResult | undefined,
+  costStats: Record<string, ModelCostRateStat> | undefined,
+  providerUnitRates: Map<string, number>,
+): Per100MEstimateDisplay | undefined {
+  const pf = typeof input.priceFactor === 'number' && Number.isFinite(input.priceFactor) && input.priceFactor >= 0
+    ? input.priceFactor
+    : undefined
+  if (probe?.ok && probe.isFree) {
+    return {
+      credits: 0,
+      source: 'free',
+      tone: 'success',
+      label: '0 积分',
+      title: '实测免费模型，消耗 1 亿 Token 预计 0 积分',
+    }
+  }
+  if (input.isFree === true || pf === 0) {
+    return {
+      credits: 0,
+      source: 'free',
+      tone: 'success',
+      label: '0 积分',
+      title: '免费模型，消耗 1 亿 Token 预计 0 积分',
+    }
+  }
+
+  const stat = costStats?.[`${input.provider}|${input.modelId}`]
+  if (
+    stat &&
+    stat.totalTokens >= MIN_MEASURED_TOKENS &&
+    stat.deltaCredits > 0 &&
+    Number.isFinite(stat.creditsPer100M)
+  ) {
+    return {
+      credits: stat.creditsPer100M,
+      source: 'measured',
+      tone: stat.creditsPer100M >= 10_000 ? 'warning' : 'neutral',
+      label: formatCreditsCompact(stat.creditsPer100M),
+      sublabel: '实测',
+      title: `基于近 30 天 ${stat.windows} 个单模型扣分窗口实测（${stat.requests} 次请求 / ${Math.round(stat.totalTokens).toLocaleString('zh-CN')} Token 扣 ${stat.deltaCredits} 分）`,
+    }
+  }
+
+  if (pf !== undefined && pf > 0) {
+    const unitRate = providerUnitRates.get(input.provider)
+    if (unitRate !== undefined && unitRate > 0) {
+      const credits = unitRate * pf
+      return {
+        credits,
+        source: 'calibrated',
+        tone: credits >= 10_000 ? 'warning' : 'neutral',
+        label: formatCreditsCompact(credits),
+        sublabel: '推算',
+        title: `按同厂商实测 x1.0 基准（约 ${Math.round(unitRate).toLocaleString('zh-CN')} 分/亿）× 倍率 ${pf} 推算`,
+      }
+    }
+
+    const ref = REFERENCE_UNIT_RATE_BY_PROVIDER[input.provider.trim().toLowerCase()]
+    const baseRate = ref?.rate ?? GENERIC_REFERENCE_UNIT_RATE
+    const credits = baseRate * pf
+    const baseNote = ref?.note ?? '通用参考（各家积分单位不同，跑出扣分记录后自动校准）'
+    return {
+      credits,
+      source: 'reference',
+      tone: 'neutral',
+      label: formatCreditsCompact(credits),
+      sublabel: '参考',
+      title: `${baseNote}（参考 x1.0=${baseRate.toLocaleString('zh-CN')} × ${pf}）`,
+    }
+  }
+
+  return undefined
+}

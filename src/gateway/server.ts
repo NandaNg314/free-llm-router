@@ -4978,9 +4978,28 @@ async function handleAggregateChat(input: {
     }
   }
 
-  // 探测到期时刻并做临期优先排序。
+  // 探测到期时刻并做排序（支持免费优先与用户自定义候选优先级）。
+  let preferFree = true
+  let customOrder: string[] | undefined
+  if (env.ACCOUNT_POOL !== undefined) {
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const routingCfg = await cnPool.getRoutingConfig()
+      preferFree = routingCfg.aggregatePreferFree !== false
+      // aggregate/auto 为多模型并集，不套单键自定义顺序，仅应用免费优先
+      if (model !== AGGREGATE_AUTO && model !== '') {
+        customOrder = routingCfg.aggregatePriority?.[model]
+      }
+    } catch {
+      // 读配置瞬时失败保持默认（免费优先 + 临期优先 + 新版 -1214 优先）
+    }
+  }
   const expiry = await probeExpiries(env, realm, routed, request.signal)
-  const ranked = rankCandidates(routed, (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+  const ranked = rankCandidates(
+    routed,
+    (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE,
+    { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
+  )
 
   if (ranked.length === 0) {
     // ⚠️ 如实区分「查不到额度」与「没有候选」—— 用户的下一步动作不同。
@@ -5349,8 +5368,10 @@ async function probeExpiries(
   for (const c of candidates) {
     const key = `${c.provider}\u0000${c.realId}`
     if (seenProviders.has(c.provider)) {
-      // 同一家已探过：复用那家的结果（按 provider 记一份）
-      out.set(key, out.get(`${c.provider}\u0000*`) ?? EXPIRY_UNUSABLE)
+      // 同一家已探过：复用那家的结果（若该候选为免费且已有可用账号但余额为 0，仍视作长期可用）
+      const prev = out.get(`${c.provider}\u0000*`) ?? EXPIRY_UNUSABLE
+      const hasAcct = out.get(`${c.provider}\u0000#hasAcct`) === 1
+      out.set(key, prev === EXPIRY_UNUSABLE && c.isFree === true && hasAcct ? EXPIRY_NEVER : prev)
       continue
     }
     seenProviders.add(c.provider)
@@ -5364,6 +5385,7 @@ async function probeExpiries(
     }
 
     let expiry = EXPIRY_UNUSABLE
+    let hasUsableAccount = false
     try {
       // 分片消歧：workbuddy 规范分片在 global；其余先查请求 realm 再回退另一分片
       const primaryRealm = c.provider === 'workbuddy' ? 'global' : realm
@@ -5392,6 +5414,8 @@ async function probeExpiries(
         out.set(key, EXPIRY_UNUSABLE)
         continue
       }
+      hasUsableAccount = true
+      out.set(`${c.provider}\u0000#hasAcct`, 1)
       const bound = c.provider === DEFAULT_PROVIDER ? bindBuddy(env) : provider
       const balanceFn = bound.balance
       if (balanceFn === undefined) {
@@ -5444,9 +5468,92 @@ async function probeExpiries(
       )
     }
     out.set(`${c.provider}\u0000*`, expiry)
-    out.set(key, expiry)
+    // 免费模型只要存在可用账号，即使余额为 0 或查不到余额也不剔除
+    out.set(key, expiry === EXPIRY_UNUSABLE && c.isFree === true && hasUsableAccount ? EXPIRY_NEVER : expiry)
   }
   return out
+}
+
+/** 面板「聚合路由排序」接口返回的单个模型总览。 */
+export interface AggregateOverviewModel {
+  key: string
+  name: string
+  candidates: Array<{
+    provider: string
+    realId: string
+    realName: string
+    isFree: boolean
+    price: number
+    supportsImage: boolean
+    disabled: boolean
+  }>
+}
+
+/**
+ * 加载聚合模型的全量候选明细（含停用状态，并按当前 `preferFree` / `aggregatePriority` 预排序）。
+ */
+export async function loadAggregateOverview(
+  env: Env,
+  realm: string,
+  signal?: AbortSignal,
+): Promise<{ preferFree: boolean; priority: Record<string, string[]>; models: AggregateOverviewModel[] }> {
+  let preferFree = true
+  let priority: Record<string, string[]> = {}
+  if (env.ACCOUNT_POOL !== undefined) {
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const cfg = await cnPool.getRoutingConfig()
+      preferFree = cfg.aggregatePreferFree !== false
+      priority = cfg.aggregatePriority ?? {}
+    } catch {
+      // 回落默认配置
+    }
+  }
+
+  const virtuals = await loadAggregateCatalog(env, realm, signal !== undefined ? { signal } : {})
+  const allProviders = new Set<string>()
+  for (const v of virtuals) {
+    for (const c of v.candidates) allProviders.add(c.provider)
+  }
+  const disabledByProvider = new Map<string, Set<string>>()
+  if (env.ACCOUNT_POOL !== undefined) {
+    for (const providerId of allProviders) {
+      const set = new Set<string>()
+      for (const r of ['cn', 'global']) {
+        try {
+          const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(r))
+          for (const id of await pool.getDisabledModels(providerId)) set.add(id.toLowerCase())
+        } catch {
+          // 忽略瞬时读取异常
+        }
+      }
+      disabledByProvider.set(providerId, set)
+    }
+  }
+
+  const models: AggregateOverviewModel[] = virtuals.map((v) => {
+    const customOrder = priority[v.key]
+    const sorted = rankCandidates(
+      v.candidates,
+      () => EXPIRY_NEVER,
+      { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
+    )
+    return {
+      key: v.key,
+      name: v.name,
+      candidates: sorted.map((c) => ({
+        provider: c.provider,
+        realId: c.realId,
+        realName: c.realName,
+        isFree: c.isFree === true || c.price === 0,
+        price: Number.isFinite(c.price) ? c.price : -1,
+        supportsImage: c.supportsImage,
+        disabled: disabledByProvider.get(c.provider)?.has(c.realId.toLowerCase()) ?? false,
+      })),
+    }
+  })
+
+  return { preferFree, priority, models }
 }
 
 /**

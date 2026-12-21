@@ -35,6 +35,7 @@ import {
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
+import { sanitizeAggregatePriority } from '../gateway/aggregate.js'
 import { appendBalanceSample, detectBurnRate } from './burn-rate.js'
 import {
   type AccountState,
@@ -88,11 +89,13 @@ import {
   recordCreditSnapshot,
   summarizeCreditDeltas,
   queryModelCreditRates,
+  queryModelCostRates,
   type RequestLogFilter,
   type RequestLogJson,
   type RequestLogQueryResult,
   type CreditDeltaSummary,
   type ModelCreditRate,
+  type ModelCostRateStat,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
 import { cstDay } from '../upstream/travel.js'
@@ -543,6 +546,10 @@ export interface RoutingConfig {
   modelFallbackEnabled?: boolean
   /** 模型降级映射表：`{ "glm-5.4": ["deepseek-v4.1-flash", "glm-5.3-flash"] }`。 */
   modelFallbackMap?: Record<string, string[]>
+  /** 聚合路由是否严格优先调用免费模型（默认 `true`）。 */
+  aggregatePreferFree?: boolean
+  /** 聚合路由自定义候选优先级：`{ "deepseek-v4-1-flash": ["workbuddy/deepseek-v4.1-flash", "loomy/deepseek-v4.1-flash-1214"] }`。 */
+  aggregatePriority?: Record<string, string[]>
 }
 
 /** 持久化在 DO 存储中的数据面 CORS 白名单配置（多 isolate 共享、重启不丢）。 */
@@ -1270,6 +1277,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       cnTaskJitter: raw?.cnTaskJitter === true,
       modelFallbackEnabled: raw?.modelFallbackEnabled === true,
       modelFallbackMap: sanitizeModelFallbackMap(raw?.modelFallbackMap),
+      aggregatePreferFree: raw?.aggregatePreferFree !== false,
+      aggregatePriority: sanitizeAggregatePriority(raw?.aggregatePriority),
       ...(typeof raw?.autoContinuation === 'boolean' ? { autoContinuation: raw.autoContinuation } : {}),
     }
     this.cachedRoutingConfig = config
@@ -1296,6 +1305,14 @@ export class AccountPoolDO extends DurableObject<Env> {
       cnTaskJitter: typeof input.cnTaskJitter === 'boolean' ? input.cnTaskJitter : (cur.cnTaskJitter === true),
       modelFallbackEnabled: typeof input.modelFallbackEnabled === 'boolean' ? input.modelFallbackEnabled : (cur.modelFallbackEnabled === true),
       modelFallbackMap: input.modelFallbackMap !== undefined ? sanitizeModelFallbackMap(input.modelFallbackMap) : (cur.modelFallbackMap ?? {}),
+      aggregatePreferFree:
+        typeof input.aggregatePreferFree === 'boolean'
+          ? input.aggregatePreferFree
+          : cur.aggregatePreferFree !== false,
+      aggregatePriority:
+        input.aggregatePriority !== undefined
+          ? sanitizeAggregatePriority(input.aggregatePriority)
+          : (cur.aggregatePriority ?? {}),
       ...(typeof nextAutoCont === 'boolean' ? { autoContinuation: nextAutoCont } : {}),
     }
     await this.ctx.storage.put('systemRoutingConfig', next)
@@ -2904,6 +2921,11 @@ export class AccountPoolDO extends DurableObject<Env> {
   /** 查询区间内各模型每 100M Token 实测烧分换算（SQLite `request_logs` 聚合）。 */
   async getModelCreditRates(sinceMs: number, untilMs: number): Promise<ModelCreditRate[]> {
     return queryModelCreditRates(this.ctx.storage.sql, this.realm, sinceMs, untilMs)
+  }
+
+  /** 基于相邻 `credit_snapshots` 单模型扣分窗口反算各模型每 1 亿 Token 真实扣分。 */
+  async getModelCostRates(realm: string, now?: number, days?: number): Promise<ModelCostRateStat[]> {
+    return queryModelCostRates(this.ctx.storage.sql, realm, now ?? Date.now(), days ?? 30)
   }
 
     /**

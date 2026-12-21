@@ -127,6 +127,7 @@ import { handleResponses } from './gateway/responses.js'
 import {
   handleChatCompletions,
   isAutoContinuationEnabled,
+  loadAggregateOverview,
   readUnifiedModelsConfig,
   refineModelScoped,
   resetAutoContinuationCache,
@@ -4074,6 +4075,51 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         envOrigins: resolveCorsOrigins(env),
       },
     })
+  }
+
+  // ── 聚合路由候选总览与自定义排序预览 ──
+  if (path === '/admin/models/aggregate' && request.method === 'GET') {
+    const overview = await loadAggregateOverview(env, 'cn', request.signal)
+    return json({ ok: true, ...overview })
+  }
+
+  // ── 每模型近 30 天单模型扣分窗口实测烧分速率（合并 cn + global 分片） ──
+  if (path === '/admin/models/cost-estimates' && request.method === 'GET') {
+    const now = Date.now()
+    const windowDays = 30
+    const merged = new Map<
+      string,
+      { windows: number; requests: number; totalTokens: number; deltaCredits: number }
+    >()
+    for (const r of ['cn', 'global']) {
+      try {
+        const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(r))
+        const stats = await pool.getModelCostRates(r, now, windowDays)
+        for (const s of stats) {
+          const k = `${s.provider}|${s.model}`
+          const cur = merged.get(k) ?? { windows: 0, requests: 0, totalTokens: 0, deltaCredits: 0 }
+          cur.windows += s.windows
+          cur.requests += s.requests
+          cur.totalTokens += s.totalTokens
+          cur.deltaCredits += s.deltaCredits
+          merged.set(k, cur)
+        }
+      } catch {
+        // 单分片异常不拖垮整体查询
+      }
+    }
+    const models: Record<
+      string,
+      { windows: number; requests: number; totalTokens: number; deltaCredits: number; creditsPer100M: number }
+    > = {}
+    for (const [k, v] of merged.entries()) {
+      models[k] = {
+        ...v,
+        deltaCredits: Math.round(v.deltaCredits * 100) / 100,
+        creditsPer100M: v.totalTokens > 0 ? Math.round(((v.deltaCredits / v.totalTokens) * 100_000_000) * 100) / 100 : 0,
+      }
+    }
+    return json({ ok: true, windowDays, models })
   }
 
   // ── 路由与调度策略配置 ──
