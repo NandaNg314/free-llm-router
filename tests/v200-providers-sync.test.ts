@@ -91,8 +91,11 @@ import {
 
 import {
   MINIMAX_CREDIT_DETAILS_PAGE_SIZE,
+  MINIMAX_DESKTOP_USER_AGENT,
+  MINIMAX_SIGN_SALT,
   minimaxProvider,
 } from '../src/providers/minimax.ts'
+import { md5Hex } from '../src/providers/md5.ts'
 
 import {
   MODELSCOPE_BASE_URL,
@@ -1022,7 +1025,80 @@ test('minimax：网络层 fetch failed 自动重试一次，并在错误里带�
         return true
       },
     )
-    assert.equal(failCalls, 2, '持续网络失败共尝试 2 次')
+    assert.equal(failCalls, 4, '状态查询与领取请求各自重试 2 次')
+  })
+})
+
+test('minimax：签到带官方桌面端 UA/签名，并在 claim 后复核 status=3 才算成功', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  let statusCalls = 0
+  const seen: Array<{ method: string; url: string; headers: Record<string, string> }> = []
+  await withMockFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    seen.push({ method, url, headers })
+    if (url.includes('/signin/status')) {
+      statusCalls += 1
+      return jsonResponse({
+        data: {
+          scene: 1,
+          days: [{ day_no: 1, points: 400, status: statusCalls === 1 ? 2 : 3, is_today: true }],
+        },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    if (url.includes('/signin/claim')) {
+      return jsonResponse({
+        data: { claim_result: 1, day_no: 1, points: 400 },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    return jsonResponse({ base_resp: { status_code: 0, status_msg: 'ok' } })
+  }) as unknown as typeof fetch, async () => {
+    const r = await minimaxProvider.checkin!(cred, AbortSignal.timeout(10_000))
+    assert.equal(r.alreadyDone, false)
+    assert.equal(r.gained, 400)
+  })
+  assert.equal(statusCalls, 2, '领取前后各查一次状态复核')
+  for (const req of seen) {
+    assert.equal(req.headers['User-Agent'], MINIMAX_DESKTOP_USER_AGENT)
+    assert.equal(req.headers['x-mavis-desktop-channel'], 'desktop')
+    assert.ok(/^\d+$/.test(req.headers['x-timestamp'] ?? ''), 'x-timestamp 必须是 Unix 秒')
+    const body = req.method === 'POST' ? '{}' : ''
+    assert.equal(
+      req.headers['x-signature'],
+      md5Hex(new TextEncoder().encode(`${req.headers['x-timestamp']}${MINIMAX_SIGN_SALT}${body}`)),
+      'x-signature = md5(ts + salt + body)',
+    )
+  }
+  const claimReq = seen.find((r) => r.url.includes('/signin/claim'))
+  assert.ok(claimReq !== undefined && claimReq.method === 'POST')
+  assert.equal(claimReq.headers['Content-Type'], 'application/json')
+})
+
+test('minimax：claim 返回成功但状态仍为可领（合成响应）→ 如实抛错，不谎报入账', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  await withMockFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/signin/status')) {
+      return jsonResponse({
+        data: { scene: 1, days: [{ day_no: 1, points: 400, status: 2, is_today: true }] },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    if (url.includes('/signin/claim') && (init?.method ?? 'GET') === 'POST') {
+      return jsonResponse({
+        data: { claim_result: 1, day_no: 1, points: 400 },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    return jsonResponse({ base_resp: { status_code: 0, status_msg: 'ok' } })
+  }) as unknown as typeof fetch, async () => {
+    await assert.rejects(
+      minimaxProvider.checkin!(cred, AbortSignal.timeout(10_000)),
+      /今日状态未变为已领取/,
+    )
   })
 })
 
