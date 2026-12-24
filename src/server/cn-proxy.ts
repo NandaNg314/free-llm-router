@@ -3,7 +3,8 @@
  *
  * ## 设计与安全原则
  * 1. **国内分流（`CN_UPSTREAM_PROXY`）**：仅对 `*.workbuddy.cn` / `*.codebuddy.cn` /
- *    `copilot.tencent.com` / `acc.tencent.com` 走指定代理（如广州阿里云隧道），避免海外机房多号风控。
+ *    `copilot.tencent.com` / `acc.tencent.com` / `xiaohuanxiong.com` 走指定代理（如广州阿里云隧道），
+ *    避免海外机房多号风控；其中 `xiaohuanxiong.com`（商汤小浣熊）直连会被 nginx 空体 403 拦截。
  * 2. **国际服一号一固定出口（`GLOBAL_EGRESS_PROXIES` + `GLOBAL_EGRESS_PINNED`）**：
  *    - 仅对 `*.workbuddy.ai` / `*.codebuddy.ai` 生效；
  *    - 优先匹配显式绑定 `uid -> node`（存量老号锁 `TY-JP` 防跨国漂移），其余按 `FNV-1a` 确定性分配；
@@ -23,6 +24,8 @@ const CN_UPSTREAM_SUFFIXES = [
   'codebuddy.cn',
   'copilot.tencent.com',
   'acc.tencent.com',
+  // 商汤小浣熊（Raccoon）：海外/机房 IP 直连被 nginx 空体 403 拦截，须走国内出口
+  'xiaohuanxiong.com',
 ] as const
 
 const GLOBAL_UPSTREAM_SUFFIXES = [
