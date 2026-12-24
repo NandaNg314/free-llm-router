@@ -4348,38 +4348,47 @@ export async function handleProviderChat(input: {
   //    `splitModelName` 会再次路由回 workbuddy，形成自我循环。
   if (providerId === 'workbuddy' && failoverDepth === 0 && model !== '' && !pinBlocked) {
     try {
-      const cnClosed = await isProviderClosedByUser(env, DEFAULT_PROVIDER)
-      if (!cnClosed) {
-        const cnModel = model.toLowerCase() === 'deepseek-v4.1-flash-sg' ? 'deepseek-v4.1-flash' : model
-        const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
-        const cnDisabled = await cnPool.getDisabledModels(DEFAULT_PROVIDER).catch(() => [] as string[])
-        const now = Date.now()
-        const cnFree = isConfirmedZeroCostModel(
-          DEFAULT_PROVIDER,
-          cnModel,
-          undefined,
-          getConfirmedCatalogFreeModels(DEFAULT_PROVIDER),
-        )
-        const hasCnUsable = !cnDisabled.includes(cnModel) && (await cnPool.listAccounts('cn', now)).some(
-          (a) =>
-            (a.provider ?? DEFAULT_PROVIDER) === DEFAULT_PROVIDER &&
-            (cnFree ? healthyForFreeModel(a, now, cnModel) : healthyForModel(a, now, cnModel)),
-        )
-        if (hasCnUsable) {
-          console.log(`[failover] 国际版 workbuddy 全部不可用或已限流，自动无缝跨渠道容灾至国内版 ${DEFAULT_PROVIDER} (模型: ${cnModel})`)
-          const fallbackBody =
-            rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-              ? { ...(rawBody as Record<string, unknown>), model: cnModel }
-              : rawBody
-          const fallbackRequest = new Request(request.url, {
-            method: 'POST',
-            // 仅保留最小必要请求头，避免将 host/cookie/content-encoding/x-flr-account 跨渠道透传
-            headers: { 'content-type': 'application/json' },
-            signal: request.signal,
-            body: JSON.stringify(fallbackBody),
-          })
-          discardBlame(blame, '已跨渠道容灾至国内版（blame 不移交）')
-          return await handleChatCompletions(fallbackRequest, env, 'cn', ctx, 1)
+      // ⚠️ 默认关闭（2026-12-24 事故后）：国际服限流时不再把流量自动压到国服，
+      // 否则 12 个 global 号的瞬时流量会击穿 4 个 CN 会话并触发上游集中吊销。
+      // 需要时可在 /admin/config/routing 显式打开 intlToCnFailover。
+      const cnPoolCheck = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const routing = await cnPoolCheck.getRoutingConfig()
+      if (routing.intlToCnFailover !== true) {
+        console.log('[failover] 国际版→国内版容灾已关闭（intlToCnFailover=false），直接向客户端报错')
+      } else {
+        const cnClosed = await isProviderClosedByUser(env, DEFAULT_PROVIDER)
+        if (!cnClosed) {
+          const cnModel = model.toLowerCase() === 'deepseek-v4.1-flash-sg' ? 'deepseek-v4.1-flash' : model
+          const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+          const cnDisabled = await cnPool.getDisabledModels(DEFAULT_PROVIDER).catch(() => [] as string[])
+          const now = Date.now()
+          const cnFree = isConfirmedZeroCostModel(
+            DEFAULT_PROVIDER,
+            cnModel,
+            undefined,
+            getConfirmedCatalogFreeModels(DEFAULT_PROVIDER),
+          )
+          const hasCnUsable = !cnDisabled.includes(cnModel) && (await cnPool.listAccounts('cn', now)).some(
+            (a) =>
+              (a.provider ?? DEFAULT_PROVIDER) === DEFAULT_PROVIDER &&
+              (cnFree ? healthyForFreeModel(a, now, cnModel) : healthyForModel(a, now, cnModel)),
+          )
+          if (hasCnUsable) {
+            console.log(`[failover] 国际版 workbuddy 全部不可用或已限流，自动无缝跨渠道容灾至国内版 ${DEFAULT_PROVIDER} (模型: ${cnModel})`)
+            const fallbackBody =
+              rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+                ? { ...(rawBody as Record<string, unknown>), model: cnModel }
+                : rawBody
+            const fallbackRequest = new Request(request.url, {
+              method: 'POST',
+              // 仅保留最小必要请求头，避免将 host/cookie/content-encoding/x-flr-account 跨渠道透传
+              headers: { 'content-type': 'application/json' },
+              signal: request.signal,
+              body: JSON.stringify(fallbackBody),
+            })
+            discardBlame(blame, '已跨渠道容灾至国内版（blame 不移交）')
+            return await handleChatCompletions(fallbackRequest, env, 'cn', ctx, 1)
+          }
         }
       }
     } catch (failoverError) {

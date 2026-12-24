@@ -559,6 +559,15 @@ export interface RoutingConfig {
   aggregateCustomGroups?: CustomAggregateGroup[]
   /** 用户隐藏（删除）的内置聚合分组键。 */
   aggregateHiddenGroups?: string[]
+  /**
+   * 国际版 workbuddy 全池失败时是否容灾到国内版 buddy。**默认 `false`（关闭）**。
+   *
+   * 2026-12-24 事故：国际服限流时自动把 12 个 global 账号的流量瞬时灌到
+   * 4 个 CN 账号（2 分钟 244 次请求 / 1.07 亿 input tokens），随后 4 个 CN
+   * 会话的 refresh token 被上游集中吊销。明确关闭这条单向容灾，避免跨渠道
+   * 把风控压力放大到国服；反向（buddy→workbuddy）仍保留。
+   */
+  intlToCnFailover?: boolean
 }
 
 /** 持久化在 DO 存储中的数据面 CORS 白名单配置（多 isolate 共享、重启不丢）。 */
@@ -1290,6 +1299,8 @@ export class AccountPoolDO extends DurableObject<Env> {
       aggregatePriority: sanitizeAggregatePriority(raw?.aggregatePriority),
       aggregateCustomGroups: sanitizeAggregateCustomGroups(raw?.aggregateCustomGroups),
       aggregateHiddenGroups: sanitizeAggregateHiddenGroups(raw?.aggregateHiddenGroups),
+      // 默认关闭：国际服问题不再自动压到国服（见 RoutingConfig 声明）
+      intlToCnFailover: raw?.intlToCnFailover === true,
       ...(typeof raw?.autoContinuation === 'boolean' ? { autoContinuation: raw.autoContinuation } : {}),
     }
     this.cachedRoutingConfig = config
@@ -1332,6 +1343,7 @@ export class AccountPoolDO extends DurableObject<Env> {
         input.aggregateHiddenGroups !== undefined
           ? sanitizeAggregateHiddenGroups(input.aggregateHiddenGroups)
           : (cur.aggregateHiddenGroups ?? []),
+      intlToCnFailover: typeof input.intlToCnFailover === 'boolean' ? input.intlToCnFailover : (cur.intlToCnFailover === true),
       ...(typeof nextAutoCont === 'boolean' ? { autoContinuation: nextAutoCont } : {}),
     }
     await this.ctx.storage.put('systemRoutingConfig', next)

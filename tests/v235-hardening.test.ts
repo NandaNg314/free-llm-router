@@ -415,11 +415,29 @@ test('workbuddy 403(11140) 不触发 OAuth 刷新；workbuddy→buddy 容灾不�
       rt.env,
       { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
     )
-    assert.equal(res.status, 200)
-    const txt = await res.text()
-    assert.ok(txt.includes('OK'))
+    assert.equal(res.status, 502, '默认关闭国际版→国内版容灾，不再把国际服限流压到国服')
     assert.equal(refreshCalled, false, 'workbuddy 403/11140 不得误触发 OAuth refresh')
-    assert.equal(cnChatCalled, true, 'workbuddy 失败后应直接容灾至国内版 buddy')
+    assert.equal(cnChatCalled, false, '默认不得容灾至国内版 buddy')
+    assert.equal(cnCatalogCalled, false, '容灾重入不得被 bareAlias 劫持进聚合拉目录')
+
+    // 显式打开开关后，容灾链路仍完整可用（与默认关闭形成正反对照）
+    await cPool.setRoutingConfig({ intlToCnFailover: true })
+    const res2 = await worker.fetch(
+      new Request('http://localhost/v1/chat/completions', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${MASTER_KEY}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: 'workbuddy/deepseek-v4.1-flash',
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
+      }),
+      rt.env,
+      { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
+    )
+    assert.equal(res2.status, 200, '显式开启 intlToCnFailover 后应恢复容灾')
+    assert.ok((await res2.text()).includes('OK'))
+    assert.equal(cnChatCalled, true, '打开开关后应容灾至国内版 buddy')
     assert.equal(cnCatalogCalled, false, '容灾重入不得被 bareAlias 劫持进聚合拉目录')
   })
 
