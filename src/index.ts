@@ -2145,6 +2145,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
        * 一条「微信不可行」的错误判断）。
        */
       mode?: string
+      /** ZCode 登录 OAuth 渠道：`bigmodel` / `zai` / `zai_cn`（缺省 `bigmodel`）。 */
+      authProvider?: string
+      channel?: string
     }
     const providerId = body.provider ?? ''
     // ⚠️ 能力声明为 login:false 的家（codearts/trae/lobsterai/minimax 等）不得从 API
@@ -2191,8 +2194,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       return json({ ok: true, provider: variant, state, authUrl: session.loginUrl })
     }
     if (providerId === 'zcode') {
-      const { startZcodeLogin } = await import('./providers/zcode.js')
-      const flow = await startZcodeLogin(AbortSignal.timeout(20_000))
+      const { startZcodeLogin, normalizeZcodeAuthProvider } = await import('./providers/zcode.js')
+      const authProvider = normalizeZcodeAuthProvider(body.authProvider ?? body.channel ?? body.mode)
+      const flow = await startZcodeLogin(AbortSignal.timeout(20_000), { authProvider })
       const state = crypto.randomUUID()
       const now = Date.now()
       const expiresInMs = typeof flow.expiresAt === 'number' && flow.expiresAt > 0
@@ -2203,7 +2207,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         { provider: 'zcode', kind: 'zcode', flow },
         now + expiresInMs + 30_000,
       )
-      return json({ ok: true, provider: 'zcode', state, authUrl: flow.authorizeUrl, expiresInMs })
+      return json({
+        ok: true,
+        provider: 'zcode',
+        state,
+        authUrl: flow.authorizeUrl,
+        expiresInMs,
+        authProvider: flow.authProvider ?? authProvider,
+      })
     }
     // ── codearts（华为云码道）：浏览器回跳式 ticket 流程 ──
     //

@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { CheckCircle2, Copy, ExternalLink, Loader2, MessageSquareText, QrCode, RotateCcw, XCircle } from 'lucide-react'
+import { CheckCircle2, Copy, ExternalLink, Globe, Loader2, MessageSquareText, QrCode, RotateCcw, XCircle } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button, buttonClass } from '@/components/ui/button'
@@ -16,6 +16,7 @@ const KIND_LABEL: Record<string, string> = {
   minimax: '用户码登录',
   loomy: '短信 / 微信登录',
   doubaowork: '豆包扫码登录',
+  zcode: '浏览器授权登录',
 }
 export const loginKindLabel = (id: string) => KIND_LABEL[id] ?? '设备码登录'
 
@@ -23,6 +24,7 @@ export const loginKindLabel = (id: string) => KIND_LABEL[id] ?? '设备码登录
 const CALLBACK_HINT: Record<string, string> = {
   codearts: '完成华为登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
   trae: '完成 TRAE 登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
+  zcode: '若 BigModel 微信扫码二维码加载失败，可点击页面底部的手机号/账号密码图标登录，或切换「Z.ai 国际」/「ZChat 国内」渠道。',
 }
 
 interface StartBody {
@@ -209,6 +211,41 @@ export function LoginFlow({ provider }: { provider: Provider }) {
         >
           {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <QrCode />} 微信扫码
         </Button>
+      </div>
+    )
+  }
+
+  if (provider.id === 'zcode') {
+    return (
+      <div className="space-y-2">
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            disabled={phase.kind === 'starting'}
+            onClick={() => void start({ authProvider: 'zai' })}
+          >
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <Globe />} Z.ai 国际
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={phase.kind === 'starting'}
+            onClick={() => void start({ authProvider: 'bigmodel' })}
+          >
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} BigModel 国内
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={phase.kind === 'starting'}
+            onClick={() => void start({ authProvider: 'zai_cn' })}
+          >
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} ZChat 国内
+          </Button>
+        </div>
+        <p className="text-muted-foreground text-xs leading-relaxed">
+          支持 Z.ai 国际、BigModel 国内与 ZChat 国内三个官方 OAuth 渠道；若 BigModel 微信二维码异常，可点页面底部短信/密码图标或改用其他渠道。
+        </p>
       </div>
     )
   }
