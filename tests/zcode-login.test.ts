@@ -16,14 +16,18 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
 import {
+  ZCODE_INVALID_FLOW_CODE,
   ZCODE_LOGIN_PLATFORM,
+  ZCODE_OAUTH_BRIDGE_URL,
   ZCODE_OAUTH_CLI_INIT_URL,
+  ZCODE_OAUTH_TOKEN_URL,
   ZCODE_ORIGIN,
   buildZcodeHeaders,
   decodeZcodeJwtPayload,
   normalizeZcodeAuthProvider,
   parseCredential,
   pollZcodeLogin,
+  rewriteZcodeAuthorizeUrl,
   startZcodeLogin,
   zcodeOauthCliPollUrl,
   type ZcodeLoginFlow,
@@ -126,7 +130,13 @@ test('init：POST /api/v1/oauth/cli/init，带 X-Platform: win32-x64 与 appVers
   assert.match(call.headers.get('x-request-id') ?? '', /^[0-9a-f-]{36}$/i)
 
   assert.equal(flow.flowId, 'flow-abc-123')
-  assert.equal(flow.authorizeUrl, INIT_OK.data.authorize_url)
+  const rewritten = new URL(flow.authorizeUrl)
+  assert.equal(rewritten.searchParams.get('state'), 'y')
+  assert.ok(
+    (rewritten.searchParams.get('redirect') ?? '').startsWith(ZCODE_OAUTH_BRIDGE_URL),
+    'bigmodel 桌面桥接：redirect 必须指向 /app/oauth/login',
+  )
+  assert.equal(flow.authorizeUrl, rewriteZcodeAuthorizeUrl(INIT_OK.data.authorize_url, 'bigmodel', '4.2.1'))
   assert.equal(flow.pollIntervalSec, 2)
   assert.equal(flow.pollToken, 'poll-token-xyz')
   assert.equal(flow.expiresAt, 1893456000)
@@ -141,10 +151,26 @@ test('init：authProvider 支持 zai / zai_cn，请求体与 flow 同步', async
     const flow = await startZcodeLogin(AbortSignal.timeout(5_000), { fetcher, authProvider: provider })
     assert.deepEqual(JSON.parse(calls[0]!.body), { provider })
     assert.equal(flow.authProvider, provider)
+    if (provider === 'zai') {
+      assert.equal(flow.authorizeUrl, INIT_OK.data.authorize_url, 'zai 不重写 authorizeUrl')
+    } else {
+      const u = new URL(flow.authorizeUrl)
+      assert.ok((u.searchParams.get('redirect_uri') ?? '').includes('provider=zai_cn'))
+    }
   }
   assert.equal(normalizeZcodeAuthProvider(' ZAI_CN '), 'zai_cn')
   assert.equal(normalizeZcodeAuthProvider('unknown'), 'bigmodel')
   assert.equal(normalizeZcodeAuthProvider(undefined), 'bigmodel')
+})
+
+test('init：rewriteBridge=false 时保留上游原始 authorizeUrl', async () => {
+  const { fetcher } = mockFetch(() => jsonResponse(INIT_OK))
+  const flow = await startZcodeLogin(AbortSignal.timeout(5_000), {
+    fetcher,
+    authProvider: 'bigmodel',
+    rewriteBridge: false,
+  })
+  assert.equal(flow.authorizeUrl, INIT_OK.data.authorize_url)
 })
 
 test('init：appVersion 选项可覆盖（仍规范化为严格三段 semver）', async () => {
@@ -438,6 +464,77 @@ test('poll：4xx（除 408/429）是终态失败，抛可读 ProviderError', asy
       },
     )
   }
+})
+
+test('poll：HTTP 400 + code 3004 抛 kind=zcode_invalid_flow（两步恢复信号）', async () => {
+  const { fetcher } = mockFetch(() => jsonResponse({ code: ZCODE_INVALID_FLOW_CODE, msg: 'invalid flow' }, 400))
+  await assert.rejects(
+    () => pollZcodeLogin(BASE_FLOW, AbortSignal.timeout(5_000), { fetcher }),
+    (err: unknown) => {
+      assert.ok(err instanceof ProviderError)
+      assert.equal(err.httpStatus, 400)
+      assert.equal(err.kind, 'zcode_invalid_flow')
+      assert.match(err.message, /3004/)
+      return true
+    },
+  )
+})
+
+test('poll：{code, state} 换票兜底 —— 校验 state 后 POST /oauth/token 用 token 建凭据', async () => {
+  const jwt = makeUnsignedJwt({ user_id: 'u-exchange' })
+  const flow: ZcodeLoginFlow = {
+    ...BASE_FLOW,
+    authProvider: 'bigmodel',
+    authorizeUrl: 'https://bigmodel.cn/login?state=st-1&redirect=https%3A%2F%2Fzcode.z.ai%2Fapp%2Foauth%2Flogin',
+  }
+  const { fetcher, calls } = mockFetch((call, index) => {
+    if (index === 0) {
+      return jsonResponse({ code: 0, data: { status: 'ready', code: 'auth-code-1', state: 'st-1' } })
+    }
+    return jsonResponse({
+      code: 0,
+      data: { token: jwt, user: { user_id: 'u-exchange', name: '换票用户' } },
+    })
+  })
+  const cred = await pollZcodeLogin(flow, AbortSignal.timeout(5_000), { fetcher })
+  assert.ok(cred !== undefined)
+  assert.equal(cred.uid, 'u-exchange')
+  assert.equal(cred.accessToken, jwt)
+  assert.equal(cred.extras['authProvider'], 'bigmodel')
+  assert.equal(calls.length, 2)
+  const tokenCall = calls[1]!
+  assert.equal(tokenCall.url, ZCODE_OAUTH_TOKEN_URL)
+  assert.equal(tokenCall.method, 'POST')
+  assert.equal(tokenCall.headers.get('authorization'), `Bearer ${flow.flowSecret}`)
+  assert.equal(tokenCall.headers.get('x-platform'), 'win32-x64')
+  assert.equal(tokenCall.headers.get('x-device-mid'), 'device-mid-fixed')
+  assert.deepEqual(JSON.parse(tokenCall.body), {
+    provider: 'bigmodel',
+    code: 'auth-code-1',
+    redirect_uri: 'https://zcode.z.ai/app/oauth/login',
+    state: 'st-1',
+  })
+})
+
+test('poll：{code, state} 换票时 state 不匹配直接拦截（不发换票请求）', async () => {
+  const flow: ZcodeLoginFlow = {
+    ...BASE_FLOW,
+    authProvider: 'bigmodel',
+    authorizeUrl: 'https://bigmodel.cn/login?state=st-1&redirect=https%3A%2F%2Fzcode.z.ai%2Fapp%2Foauth%2Flogin',
+  }
+  const { fetcher, calls } = mockFetch(() => jsonResponse({
+    code: 0,
+    data: { status: 'ready', code: 'auth-code-1', state: 'wrong-state' },
+  }))
+  await assert.rejects(
+    () => pollZcodeLogin(flow, AbortSignal.timeout(5_000), { fetcher }),
+    (err: unknown) => {
+      assert.ok(err instanceof ProviderError)
+      assert.match(err.message, /state/)
+      return true
+    },
+  )
+  assert.equal(calls.length, 1, 'state 不匹配时不得发起换票请求')
 })
 
 test('poll：status=failed / expired / cancelled 都抛可读 ProviderError', async () => {

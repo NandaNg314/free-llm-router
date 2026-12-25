@@ -24,7 +24,7 @@ export const loginKindLabel = (id: string) => KIND_LABEL[id] ?? '设备码登录
 const CALLBACK_HINT: Record<string, string> = {
   codearts: '完成华为登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
   trae: '完成 TRAE 登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
-  zcode: '若 BigModel 微信扫码二维码加载失败，可点击页面底部的手机号/账号密码图标登录，或切换「Z.ai 国际」/「ZChat 国内」渠道。',
+  zcode: '国内手机号优先使用「Z.ai 国内」；旧版 BigModel 若触发 3004 会自动引导先关联 Z.ai 国内再完成授权。若微信二维码灰框提示阻止访问本地网络，可点页面底部短信/密码图标，或将 open.weixin.qq.com 设为代理直连。',
 }
 
 interface StartBody {
@@ -45,6 +45,10 @@ interface PollBody {
   nickname?: string
   status?: string
   message?: string
+  step?: string
+  authUrl?: string
+  authProvider?: string
+  expiresInMs?: number
 }
 
 type Phase =
@@ -94,7 +98,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
   useEffect(() => {
     if (!pollToken) return
     const buddyPath = provider.id === 'buddy' ? '/admin/login/poll' : '/admin/providers/login/poll'
-    const deadline = Date.now() + Math.min((phase.kind === 'waiting' && phase.start.expiresInMs) || 5 * 60_000, 15 * 60_000)
+    let deadline = Date.now() + Math.min((phase.kind === 'waiting' && phase.start.expiresInMs) || 5 * 60_000, 15 * 60_000)
     let timer: ReturnType<typeof setTimeout>
     const tick = async () => {
       if (!alive.current) return
@@ -112,6 +116,24 @@ export function LoginFlow({ provider }: { provider: Provider }) {
             state: pollToken,
             nickname: r.nickname,
           })
+        if (r.status === 'step_changed' && r.authUrl) {
+          deadline = Date.now() + Math.min(r.expiresInMs || 5 * 60_000, 15 * 60_000)
+          setPhase((p) =>
+            p.kind === 'waiting'
+              ? {
+                  kind: 'waiting',
+                  start: {
+                    ...p.start,
+                    authUrl: r.authUrl,
+                    ...(r.expiresInMs ? { expiresInMs: r.expiresInMs } : {}),
+                  },
+                  message: r.message || '请打开下方新的授权链接继续完成登录…',
+                }
+              : p,
+          )
+          timer = setTimeout(tick, POLL_MS)
+          return
+        }
         if (r.status === 'failed' || r.status === 'canceled' || r.message === '会话不存在或已过期')
           return setPhase({ kind: 'failed', message: r.message || '登录失败' })
         if (r.message) setPhase((p) => (p.kind === 'waiting' ? { ...p, message: r.message! } : p))
@@ -222,6 +244,14 @@ export function LoginFlow({ provider }: { provider: Provider }) {
           <Button
             size="sm"
             disabled={phase.kind === 'starting'}
+            onClick={() => void start({ authProvider: 'zai_cn' })}
+          >
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} Z.ai 国内（推荐）
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={phase.kind === 'starting'}
             onClick={() => void start({ authProvider: 'zai' })}
           >
             {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <Globe />} Z.ai 国际
@@ -232,19 +262,11 @@ export function LoginFlow({ provider }: { provider: Provider }) {
             disabled={phase.kind === 'starting'}
             onClick={() => void start({ authProvider: 'bigmodel' })}
           >
-            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} BigModel 国内
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={phase.kind === 'starting'}
-            onClick={() => void start({ authProvider: 'zai_cn' })}
-          >
-            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} ZChat 国内
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} BigModel（旧版）
           </Button>
         </div>
         <p className="text-muted-foreground text-xs leading-relaxed">
-          支持 Z.ai 国际、BigModel 国内与 ZChat 国内三个官方 OAuth 渠道；若 BigModel 微信二维码异常，可点页面底部短信/密码图标或改用其他渠道。
+          国内手机号优先用「Z.ai 国内」；旧版 BigModel 首次授权如遇 3004 会自动引导先关联 Z.ai 国内再完成授权。若微信二维码灰框提示阻止访问本地网络，可改用页面底部短信/密码图标，或把 open.weixin.qq.com 放进代理直连。
         </p>
       </div>
     )

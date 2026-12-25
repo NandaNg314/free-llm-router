@@ -117,6 +117,21 @@ export const ZCODE_OAUTH_CLI_INIT_URL = `${ZCODE_ORIGIN}/api/v1/oauth/cli/init`
 export const zcodeOauthCliPollUrl = (flowId: string): string =>
   `${ZCODE_ORIGIN}/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`
 
+/** OAuth 换票端点（`{code, state}` 兜底用）。 */
+export const ZCODE_OAUTH_TOKEN_URL = `${ZCODE_ORIGIN}/api/v1/oauth/token`
+
+/** 桌面端 OAuth 桥接页（BigModel / Z.ai 国内版回调中转）。 */
+export const ZCODE_OAUTH_BRIDGE_URL = `${ZCODE_ORIGIN}/app/oauth/login`
+
+/** 授权流程失效业务码（HTTP 400 + code 3004）。 */
+export const ZCODE_INVALID_FLOW_CODE = '3004'
+
+/** 营销触达端点（活动标题 / 可领套餐 / 一亿 Token 权益）。 */
+export const ZCODE_MARKETING_TOUCH_URL = `${ZCODE_ORIGIN}/api/v1/marketing/touch?seq=0`
+
+/** 当前生效套餐端点。 */
+export const ZCODE_BILLING_CURRENT_URL = `${ZCODE_ORIGIN}/api/v1/zcode-plan/billing/current`
+
 /** 客户端版本兜底值（升级至 4.2.1，严格三段 semver，绝不发四段 PE 版本）。 */
 export const ZCODE_APP_VERSION_FALLBACK = '4.2.1'
 
@@ -2146,11 +2161,39 @@ export function normalizeZcodeAuthProvider(raw?: string): ZcodeAuthProvider {
     : 'bigmodel'
 }
 
+/**
+ * 把上游返回的授权页 URL 重写为桌面端桥接回调。
+ *
+ * - `bigmodel` / `zai_cn`：把回调参数指向 `ZCODE_OAUTH_BRIDGE_URL`（它再中转
+ *   `zcode://oauth/callback`），否则浏览器会落到一个无法回到本服务的地址。
+ * - `zai`：上游已直接支持 CLI 回调，原样返回。
+ */
+export function rewriteZcodeAuthorizeUrl(
+  rawUrl: string,
+  authProvider: ZcodeAuthProvider,
+  appVersion: string,
+): string {
+  if (authProvider === 'zai') return rawUrl
+  if (authProvider !== 'bigmodel' && authProvider !== 'zai_cn') return rawUrl
+  let u: URL
+  try {
+    u = new URL(rawUrl)
+  } catch {
+    return rawUrl
+  }
+  const bridge = `${ZCODE_OAUTH_BRIDGE_URL}?redirect=${encodeURIComponent('zcode://oauth/callback')}&app_version=${encodeURIComponent(normalizeZcodeSemver(appVersion))}${authProvider === 'zai_cn' ? '&provider=zai_cn' : ''}`
+  const redirectKey = authProvider === 'bigmodel' ? 'redirect' : 'redirect_uri'
+  u.searchParams.set(redirectKey, bridge)
+  return u.toString()
+}
+
 /** 登录流程的可注入选项（测试用；生产调用不传，走全局 fetch 与默认版本）。 */
 export interface ZcodeLoginOptions {
   fetcher?: typeof fetch
   appVersion?: string
   authProvider?: ZcodeAuthProvider
+  /** 是否重写桌面桥接回调 URL（默认 `true`；测试/特殊场景可关闭）。 */
+  rewriteBridge?: boolean
 }
 
 /** 一次登录流程的状态。 */
@@ -2272,6 +2315,9 @@ export async function startZcodeLogin(
       message: 'ZCode 授权初始化响应缺合法的 authorize_url',
     })
   }
+  const finalAuthorizeUrl = options.rewriteBridge === false
+    ? authorizeUrl
+    : rewriteZcodeAuthorizeUrl(authorizeUrl, authProvider, appVersion)
   const rawInterval = data['poll_interval_sec']
   const pollIntervalSec = typeof rawInterval === 'number'
     && Number.isFinite(rawInterval) && rawInterval >= 1
@@ -2284,7 +2330,7 @@ export async function startZcodeLogin(
   const pollToken = readString(data, ['poll_token'])
   return {
     flowId,
-    authorizeUrl,
+    authorizeUrl: finalAuthorizeUrl,
     flowSecret,
     pollIntervalSec,
     ...(pollToken === undefined ? {} : { pollToken }),
@@ -2341,6 +2387,15 @@ export async function pollZcodeLogin(
   // ⚠️ 4xx（除 408/429）才是终态失败；5xx 与网络错误继续重试。
   if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
     const text = await res.text().catch(() => '')
+    const code = extractZcodeBusinessCode(text)
+    if (res.status === 400 && code === ZCODE_INVALID_FLOW_CODE) {
+      throw new ProviderError({
+        provider: 'zcode',
+        httpStatus: 400,
+        kind: 'zcode_invalid_flow',
+        message: 'ZCode 授权流程已失效（HTTP 400，code 3004）',
+      })
+    }
     throw new ProviderError({
       provider: 'zcode',
       httpStatus: res.status,
@@ -2390,14 +2445,112 @@ export async function pollZcodeLogin(
     })
   }
 
-  const jwt = readString(data, ['token'])
+  let credentialData: Record<string, unknown> = data
+  let jwt = readString(credentialData, ['token'])
+  if (jwt === undefined) {
+    // ⚠️ 上游在某些渠道（BigModel / Z.ai 国内）不在 poll 里直接发 token，
+    // 而是返回 `{code, state}`，需要用 CLI 会话密钥去 `/oauth/token` 换票。
+    const dataCode = readString(credentialData, ['code'])
+    const dataState = readString(credentialData, ['state'])
+    if (dataCode !== undefined && dataState !== undefined) {
+      const authProvider = normalizeZcodeAuthProvider(flow.authProvider)
+      const redirectKey = authProvider === 'bigmodel' ? 'redirect' : 'redirect_uri'
+      let authorize: URL
+      try {
+        authorize = new URL(flow.authorizeUrl)
+      } catch {
+        throw new ProviderError({
+          provider: 'zcode',
+          message: '授权流程的 authorizeUrl 无法解析，请重新发起登录',
+        })
+      }
+      const expectedState = authorize.searchParams.get('state')
+      const redirectUri = authorize.searchParams.get(redirectKey)
+      if (expectedState === null || expectedState === '' || dataState !== expectedState) {
+        throw new ProviderError({
+          provider: 'zcode',
+          message: '授权响应 state 与当前流程不匹配，请重新发起',
+        })
+      }
+      if (redirectUri === null || redirectUri === '') {
+        throw new ProviderError({
+          provider: 'zcode',
+          message: '授权流程缺少回调地址，请重新发起',
+        })
+      }
+      const exchangeHeaders: Record<string, string> = {
+        Authorization: `Bearer ${flow.flowSecret}`,
+        'Content-Type': 'application/json',
+        'User-Agent': `ZCode/${appVersion}`,
+        'HTTP-Referer': ZCODE_ORIGIN,
+        'X-ZCode-App-Version': appVersion,
+        'X-Platform': ZCODE_LOGIN_PLATFORM,
+        'X-Release-Channel': 'production',
+        'X-Title': 'Z Code@electron',
+        'X-Request-Id': crypto.randomUUID(),
+      }
+      if (typeof flow.deviceMid === 'string' && flow.deviceMid.trim().length > 0) {
+        exchangeHeaders['X-Device-Mid'] = flow.deviceMid.trim()
+      }
+      let tokenRes: Response
+      try {
+        tokenRes = await fetchImpl(ZCODE_OAUTH_TOKEN_URL, {
+          method: 'POST',
+          headers: exchangeHeaders,
+          body: JSON.stringify({
+            provider: authProvider,
+            code: dataCode,
+            redirect_uri: redirectUri,
+            state: dataState,
+          }),
+          signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+        })
+      } catch (error) {
+        throw new ProviderError({
+          provider: 'zcode',
+          retryable: true,
+          message: `ZCode 授权换票请求失败：${error instanceof Error ? error.message : String(error)}`,
+        })
+      }
+      const tokenText = await tokenRes.text().catch(() => '')
+      let tokenParsed: unknown
+      try {
+        tokenParsed = JSON.parse(tokenText)
+      } catch {
+        tokenParsed = undefined
+      }
+      const tokenEnvelope = isRecord(tokenParsed) ? tokenParsed : undefined
+      const tokenCode = tokenEnvelope?.['code']
+      const tokenData = tokenEnvelope !== undefined && isRecord(tokenEnvelope['data'])
+        ? tokenEnvelope['data']
+        : undefined
+      if (
+        !tokenRes.ok
+        || tokenEnvelope === undefined
+        || (tokenCode !== 0 && tokenCode !== '0')
+        || tokenData === undefined
+        || readString(tokenData, ['token']) === undefined
+      ) {
+        const detail = tokenEnvelope !== undefined
+          ? readString(tokenEnvelope, ['msg', 'message']) ?? `code=${String(tokenCode)}`
+          : tokenText.slice(0, 160)
+        throw new ProviderError({
+          provider: 'zcode',
+          httpStatus: tokenRes.status,
+          message: `ZCode 授权换票失败（HTTP ${tokenRes.status}）：${detail}`,
+        })
+      }
+      credentialData = tokenData
+      jwt = readString(credentialData, ['token'])
+    }
+  }
   if (jwt === undefined) {
     throw new ProviderError({
       provider: 'zcode',
       message: 'ZCode 轮询响应 ready 但缺 token（zcode JWT）',
     })
   }
-  const user = isRecord(data['user']) ? data['user'] : undefined
+  const user = isRecord(credentialData['user']) ? credentialData['user'] : undefined
   // ⚠️ user_id 可能是数字（bigmodel / z.ai 两种形态都可能），必须用 readIdString。
   const userId = user === undefined
     ? undefined
@@ -2417,8 +2570,8 @@ export async function pollZcodeLogin(
 
   // 第三方 access token（bigmodel / zai）**可选**：推理只用 zcode JWT，
   // 这两个 token 仅作备用身份记录进 extras；缺失时不能拒绝整轮登录。
-  const bigmodel = isRecord(data['bigmodel']) ? data['bigmodel'] : undefined
-  const zai = isRecord(data['zai']) ? data['zai'] : undefined
+  const bigmodel = isRecord(credentialData['bigmodel']) ? credentialData['bigmodel'] : undefined
+  const zai = isRecord(credentialData['zai']) ? credentialData['zai'] : undefined
   const bigmodelAccessToken = bigmodel === undefined
     ? undefined
     : readString(bigmodel, ['access_token', 'accessToken'])
@@ -2460,5 +2613,713 @@ export async function pollZcodeLogin(
     expiresAt: 0,
     nickname: displayName ?? uid,
     extras,
+  }
+}
+
+// ─────────────────────────── 一亿 Token 活动 / 验证码 / 领卡 ───────────────────────────
+
+/** 阿里云验证码配置（来自 `client/configs` 的 `data.configs.captcha`）。 */
+export interface ZcodeCaptchaConfig {
+  enabled: boolean
+  region: string
+  prefix: string
+  sceneId: string
+}
+
+/** 一条权益（如「GLM-5.4 · 1亿 Token（每月）」）。 */
+export interface ZcodeGrantItem {
+  name: string
+  units: number
+  period: string
+  formatted: string
+}
+
+/** 可领取套餐摘要。 */
+export interface ZcodePlanSummary {
+  planId: string
+  name: string
+  description: string
+  priority: number
+  grants: ZcodeGrantItem[]
+  effectiveAt?: number
+  campaignTitle?: string
+  campaignBody?: string
+  startsAt?: number
+  endsAt?: number
+}
+
+/** 当前生效套餐。 */
+export interface ZcodeActivePlan {
+  userPlanId: string
+  planId: string
+  name: string
+  status: string
+  startsAt?: number
+  endsAt?: number
+  grants: ZcodeGrantItem[]
+}
+
+/** 可领套餐汇总（含验证码配置与非致命告警）。 */
+export interface ZcodeClaimableResult {
+  claimable: ZcodePlanSummary[]
+  active: ZcodeActivePlan[]
+  captcha: ZcodeCaptchaConfig
+  warnings: string[]
+}
+
+/** 正式领卡结果。 */
+export interface ZcodeClaimSubmitResult {
+  ok: boolean
+  alreadyClaimed: boolean
+  challenge?: boolean
+  captchaRejected?: boolean
+  code: number
+  planId: string
+  name?: string
+  startsAt?: number
+  endsAt?: number
+  message: string
+}
+
+/** 验证码配置兜底默认值（上游 `client/configs` 不可用时使用）。 */
+const DEFAULT_ZCODE_CAPTCHA_CONFIG: ZcodeCaptchaConfig = {
+  enabled: true,
+  region: 'cn',
+  prefix: 'no8xfe',
+  sceneId: '11xygtvd',
+}
+
+/** 验证码配置缓存 TTL（10 分钟）。 */
+const ZCODE_CAPTCHA_CACHE_TTL_MS = 10 * 60 * 1000
+
+let zcodeCaptchaCache: { value: ZcodeCaptchaConfig; expiresAt: number } | undefined
+
+/** 解析 `client/configs` 响应中的 captcha 配置，缺字段回退默认值。 */
+function parseZcodeCaptchaConfig(payload: unknown): ZcodeCaptchaConfig | undefined {
+  if (!isRecord(payload)) return undefined
+  const data = isRecord(payload['data']) ? payload['data'] : undefined
+  const configs = data !== undefined && isRecord(data['configs'])
+    ? data['configs']
+    : (isRecord(payload['configs']) ? payload['configs'] : undefined)
+  const captcha = configs !== undefined && isRecord(configs['captcha'])
+    ? configs['captcha']
+    : (data !== undefined && isRecord(data['captcha']) ? data['captcha'] : undefined)
+  if (captcha === undefined) return undefined
+  const enabled = typeof captcha['enabled'] === 'boolean' ? captcha['enabled'] : true
+  const region = readString(captcha, ['region']) ?? DEFAULT_ZCODE_CAPTCHA_CONFIG.region
+  const prefix = readString(captcha, ['prefix']) ?? DEFAULT_ZCODE_CAPTCHA_CONFIG.prefix
+  const sceneId = readString(captcha, ['sceneId', 'scene_id', 'sceneID']) ?? DEFAULT_ZCODE_CAPTCHA_CONFIG.sceneId
+  return { enabled, region, prefix, sceneId }
+}
+
+/**
+ * 拉取阿里云验证码配置（10 分钟模块级缓存）。
+ *
+ * ⚠️ 注入 `fetcher` 或 `force: true` 时**不使用缓存**，避免单测之间互相污染。
+ * 远端失败时回退默认值，绝不抛错阻塞活动发现。
+ */
+export async function fetchZcodeCaptchaConfig(
+  signal: AbortSignal,
+  options: { fetcher?: typeof fetch; force?: boolean } = {},
+): Promise<ZcodeCaptchaConfig> {
+  const now = Date.now()
+  if (options.fetcher === undefined && options.force !== true && zcodeCaptchaCache !== undefined && now < zcodeCaptchaCache.expiresAt) {
+    return { ...zcodeCaptchaCache.value }
+  }
+  const fetchImpl = options.fetcher ?? fetch
+  try {
+    const url = `${ZCODE_CLIENT_CONFIGS_URL}?app_version=${encodeURIComponent(ZCODE_APP_VERSION_FALLBACK)}&platform=win32-x64`
+    const res = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    })
+    if (!res.ok) return { ...DEFAULT_ZCODE_CAPTCHA_CONFIG }
+    const parsed: unknown = await res.json()
+    const config = parseZcodeCaptchaConfig(parsed)
+    if (config === undefined) return { ...DEFAULT_ZCODE_CAPTCHA_CONFIG }
+    if (options.fetcher === undefined) {
+      zcodeCaptchaCache = { value: { ...config }, expiresAt: now + ZCODE_CAPTCHA_CACHE_TTL_MS }
+    }
+    return config
+  } catch {
+    return { ...DEFAULT_ZCODE_CAPTCHA_CONFIG }
+  }
+}
+
+/**
+ * 补发客户端活跃上报（`app_launch` / `app_daily_active`），官方完整载荷。
+ *
+ * 单条失败静默吞掉不阻塞后续活动查询（服务端按 device_mid + 日期幂等去重）。
+ */
+export async function reportZcodeActivationEvents(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+  fetcher?: typeof fetch,
+): Promise<void> {
+  const fetchImpl = fetcher ?? fetch
+  const appVersion = resolveZcodeAppVersion(credential.extras[EXTRA_APP_VERSION])
+  const deviceMid = credential.extras[EXTRA_DEVICE_MID] ?? credential.uid
+  for (const element of ['app_launch', 'app_daily_active']) {
+    try {
+      await fetchImpl(ZCODE_EVENT_REPORT_URL, {
+        method: 'POST',
+        headers: buildZcodeHeaders(credential, { json: true }),
+        body: JSON.stringify({
+          event_id: crypto.randomUUID(),
+          client_timezone: 'Asia/Shanghai',
+          client_language: 'zh-CN',
+          element_name: element,
+          event_region: 'app',
+          event_type: 'view',
+          event_text: '',
+          event_extra_detail: {},
+          user_id: credential.uid,
+          screen_resolution: '2560x1440',
+          app_version: appVersion,
+          device_os_category: 'windows',
+          device_os_version: '10.0.22631',
+          device_mid: deviceMid,
+          mac_id: '',
+          marketing_params: '{}',
+        }),
+        signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      })
+    } catch {
+      // 单条失败不阻塞（下一次调用会再补）。
+    }
+  }
+}
+
+/** 去掉小数末尾多余的 0。 */
+function trimUnitNumber(value: number): string {
+  return value.toFixed(2).replace(/\.?0+$/, '')
+}
+
+/** 把 Token 数量格式化为「1亿」「5000万」等中文量级。 */
+function formatZcodeTokenUnits(units: number): string {
+  if (units >= 1e8) return `${trimUnitNumber(units / 1e8)}亿`
+  if (units >= 1e4) return `${trimUnitNumber(units / 1e4)}万`
+  return trimUnitNumber(units)
+}
+
+/** 归一化周期文案。 */
+function normalizeZcodePeriodLabel(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.trim() === '') return '有效期内'
+  const value = raw.trim()
+  const key = value.toLowerCase().replace(/[\s-]+/g, '_')
+  const map: Record<string, string> = {
+    daily: '每日',
+    day: '每日',
+    weekly: '每周',
+    week: '每周',
+    monthly: '每月',
+    month: '每月',
+    yearly: '每年',
+    year: '每年',
+    annual: '每年',
+    one_time: '一次性',
+    onetime: '一次性',
+    once: '一次性',
+    lifetime: '长期',
+    permanent: '长期',
+  }
+  return map[key] ?? value
+}
+
+/** 秒/毫秒时间戳统一成毫秒（上游多数给 Unix 秒）。 */
+function toZcodeEpochMs(raw: unknown): number | undefined {
+  const value = typeof raw === 'number'
+    ? raw
+    : typeof raw === 'string' && /^\d+(?:\.\d+)?$/.test(raw.trim())
+      ? Number(raw.trim())
+      : NaN
+  if (!Number.isFinite(value) || value <= 0) return undefined
+  return value < 1e12 ? Math.round(value * 1000) : Math.round(value)
+}
+
+/** 从上游权益数组解析 grants（只保留模型 Token 额度）。 */
+function parseZcodeGrants(raw: unknown, fallbackName: string): ZcodeGrantItem[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : (isRecord(raw) && Array.isArray(raw['grants']) ? raw['grants'] : undefined)
+  if (list === undefined) return []
+  const out: ZcodeGrantItem[] = []
+  for (const item of list) {
+    if (!isRecord(item)) continue
+    const meter = readString(item, ['meter', 'meter_type', 'meterType'])
+    if (meter !== 'model_usage') continue
+    const unitType = readString(item, ['unit_type', 'unitType'])
+    if (unitType !== 'token') continue
+    const rawUnits = item['units'] ?? item['unit'] ?? item['amount'] ?? item['quota'] ?? item['total_units'] ?? item['totalUnits']
+    const units = typeof rawUnits === 'number'
+      ? rawUnits
+      : typeof rawUnits === 'string' && /^\d+(?:\.\d+)?$/.test(rawUnits.trim())
+        ? Number(rawUnits.trim())
+        : NaN
+    if (!Number.isFinite(units) || units <= 0) continue
+    const name = readString(item, ['name', 'title', 'display_name', 'displayName', 'show_name', 'showName']) ?? fallbackName
+    const period = normalizeZcodePeriodLabel(
+      item['period'] ?? item['period_label'] ?? item['periodLabel'] ?? item['cycle'] ?? item['period_type'] ?? item['periodType'],
+    )
+    out.push({
+      name,
+      units,
+      period,
+      formatted: `${name} · ${formatZcodeTokenUnits(units)} Token（${period}）`,
+    })
+  }
+  return out
+}
+
+interface ZcodeCampaignContext {
+  campaignTitle?: string
+  campaignBody?: string
+  startsAt?: number
+  endsAt?: number
+}
+
+/** 解析单条套餐摘要。 */
+function parseZcodePlanSummary(
+  rec: Record<string, unknown>,
+  campaign: ZcodeCampaignContext = {},
+): ZcodePlanSummary | undefined {
+  const planId = readString(rec, ['plan_id', 'planId'])
+  if (planId === undefined) return undefined
+  const name = readString(rec, ['name', 'title', 'plan_name', 'planName']) ?? planId
+  const description = readString(rec, ['description', 'desc', 'summary', 'body']) ?? ''
+  const rawPriority = rec['priority']
+  const priority = typeof rawPriority === 'number' && Number.isFinite(rawPriority)
+    ? rawPriority
+    : typeof rawPriority === 'string' && /^-?\d+$/.test(rawPriority.trim())
+      ? Number(rawPriority.trim())
+      : 0
+  const grants = parseZcodeGrants(rec['entitlements'] ?? rec['grants'], name)
+  const effectiveAt = toZcodeEpochMs(
+    rec['effective_at'] ?? rec['effectiveAt'] ?? rec['starts_at'] ?? rec['startsAt'] ?? rec['start_time'] ?? rec['startTime'],
+  )
+  const campaignTitle = readString(rec, ['campaign_title', 'campaignTitle', 'activity_title', 'activityTitle'])
+    ?? campaign.campaignTitle
+  const campaignBody = readString(rec, ['campaign_body', 'campaignBody', 'activity_body', 'body', 'description'])
+    ?? campaign.campaignBody
+  const startsAt = toZcodeEpochMs(
+    rec['starts_at'] ?? rec['startsAt'] ?? rec['start_at'] ?? rec['startAt'] ?? rec['start_time'] ?? rec['startTime'],
+  ) ?? campaign.startsAt
+  const endsAt = toZcodeEpochMs(
+    rec['ends_at'] ?? rec['endsAt'] ?? rec['end_at'] ?? rec['endAt'] ?? rec['end_time'] ?? rec['endTime'],
+  ) ?? campaign.endsAt
+  return {
+    planId,
+    name,
+    description,
+    priority,
+    grants,
+    ...(effectiveAt === undefined ? {} : { effectiveAt }),
+    ...(campaignTitle === undefined ? {} : { campaignTitle }),
+    ...(campaignBody === undefined ? {} : { campaignBody }),
+    ...(startsAt === undefined ? {} : { startsAt }),
+    ...(endsAt === undefined ? {} : { endsAt }),
+  }
+}
+
+/** 合并同 planId 的摘要（保留已有字段，补全缺失字段与 grants）。 */
+function mergeZcodePlanSummary(existing: ZcodePlanSummary, incoming: ZcodePlanSummary): ZcodePlanSummary {
+  const grants = [...existing.grants]
+  for (const grant of incoming.grants) {
+    if (!grants.some((g) => g.formatted === grant.formatted)) grants.push(grant)
+  }
+  return {
+    ...existing,
+    name: existing.name !== '' && existing.name !== existing.planId ? existing.name : incoming.name,
+    description: existing.description !== '' ? existing.description : incoming.description,
+    priority: existing.priority !== 0 ? existing.priority : incoming.priority,
+    // 同 planId 时优先保留更明确的优先级（营销侧常给真实活动权重）。
+    grants,
+    ...(existing.effectiveAt === undefined && incoming.effectiveAt !== undefined ? { effectiveAt: incoming.effectiveAt } : {}),
+    ...(existing.campaignTitle === undefined && incoming.campaignTitle !== undefined ? { campaignTitle: incoming.campaignTitle } : {}),
+    ...(existing.campaignBody === undefined && incoming.campaignBody !== undefined ? { campaignBody: incoming.campaignBody } : {}),
+    ...(existing.startsAt === undefined && incoming.startsAt !== undefined ? { startsAt: incoming.startsAt } : {}),
+    ...(existing.endsAt === undefined && incoming.endsAt !== undefined ? { endsAt: incoming.endsAt } : {}),
+  }
+}
+
+/** 解析 preview 响应中的可领套餐。 */
+function parseZcodePreviewPlans(payload: unknown): ZcodePlanSummary[] {
+  if (!isRecord(payload)) return []
+  const data = isRecord(payload['data']) ? payload['data'] : undefined
+  const rawPlans = Array.isArray(data?.['plans'])
+    ? data['plans']
+    : (Array.isArray(payload['plans']) ? payload['plans'] : [])
+  const campaign: ZcodeCampaignContext = {
+    campaignTitle: readString(payload, ['campaign_title', 'campaignTitle', 'activity_title', 'activityTitle'])
+      ?? (data === undefined ? undefined : readString(data, ['campaign_title', 'campaignTitle', 'activity_title', 'activityTitle'])),
+    campaignBody: readString(payload, ['campaign_body', 'campaignBody', 'activity_body', 'activityBody'])
+      ?? (data === undefined ? undefined : readString(data, ['campaign_body', 'campaignBody', 'activity_body', 'activityBody'])),
+    startsAt: toZcodeEpochMs(payload['starts_at'] ?? payload['startsAt'] ?? data?.['starts_at'] ?? data?.['startsAt']),
+    endsAt: toZcodeEpochMs(payload['ends_at'] ?? payload['endsAt'] ?? data?.['ends_at'] ?? data?.['endsAt']),
+  }
+  const out: ZcodePlanSummary[] = []
+  for (const item of rawPlans) {
+    if (!isRecord(item)) continue
+    const summary = parseZcodePlanSummary(item, campaign)
+    if (summary !== undefined) out.push(summary)
+  }
+  return out
+}
+
+/** 递归遍历 marketing/touch 的 deliveries，提取活动信息与可领套餐。 */
+function parseZcodeMarketingPlans(payload: unknown): ZcodePlanSummary[] {
+  const byId = new Map<string, ZcodePlanSummary>()
+  const add = (summary: ZcodePlanSummary | undefined): void => {
+    if (summary === undefined) return
+    const existing = byId.get(summary.planId)
+    byId.set(summary.planId, existing === undefined ? summary : mergeZcodePlanSummary(existing, summary))
+  }
+  const visit = (node: unknown, inherited: ZcodeCampaignContext, depth: number): void => {
+    if (depth > 10 || node === null || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, inherited, depth + 1)
+      return
+    }
+    const rec = node as Record<string, unknown>
+    const campaignRec = isRecord(rec['campaign']) ? rec['campaign'] : undefined
+    const campaignTitle = readString(rec, ['campaign_title', 'campaignTitle', 'activity_title', 'activityTitle', 'title'])
+      ?? (campaignRec === undefined ? undefined : readString(campaignRec, ['title', 'campaign_title', 'campaignTitle', 'activity_title', 'name']))
+      ?? inherited.campaignTitle
+    const campaignBody = readString(rec, ['campaign_body', 'campaignBody', 'activity_body', 'activityBody', 'body', 'description'])
+      ?? (campaignRec === undefined ? undefined : readString(campaignRec, ['body', 'description', 'desc', 'content', 'campaign_body']))
+      ?? inherited.campaignBody
+    const startsAt = toZcodeEpochMs(
+      rec['starts_at'] ?? rec['startsAt'] ?? rec['start_at'] ?? rec['startAt'] ?? rec['start_time'] ?? rec['startTime']
+        ?? campaignRec?.['starts_at'] ?? campaignRec?.['startsAt'] ?? campaignRec?.['start_at'] ?? campaignRec?.['startAt'],
+    ) ?? inherited.startsAt
+    const endsAt = toZcodeEpochMs(
+      rec['ends_at'] ?? rec['endsAt'] ?? rec['end_at'] ?? rec['endAt'] ?? rec['end_time'] ?? rec['endTime']
+        ?? campaignRec?.['ends_at'] ?? campaignRec?.['endsAt'] ?? campaignRec?.['end_at'] ?? campaignRec?.['endAt'],
+    ) ?? inherited.endsAt
+    const context: ZcodeCampaignContext = { campaignTitle, campaignBody, startsAt, endsAt }
+
+    const plan = isRecord(rec['plan']) ? rec['plan'] : undefined
+    const action = isRecord(rec['action']) ? rec['action'] : undefined
+    const actionType = action === undefined ? undefined : readString(action, ['type'])
+    const isClaimAction = actionType === 'claim_zcode_plan' || actionType === 'claim_plan'
+
+    let planId = readString(rec, ['plan_id', 'planId']) ?? (plan === undefined ? undefined : readString(plan, ['plan_id', 'planId']))
+    let planSource: Record<string, unknown> | undefined = plan ?? rec
+    if (planId === undefined && action !== undefined && isClaimAction) {
+      planId = readString(action, ['plan_id', 'planId'])
+      if (planId === undefined) {
+        const actionPayload = isRecord(action['payload'])
+          ? action['payload']
+          : (isRecord(action['params']) ? action['params'] : undefined)
+        if (actionPayload !== undefined) planId = readString(actionPayload, ['plan_id', 'planId'])
+      }
+      planSource = action
+    }
+    const hasEntitlements = rec['entitlements'] !== undefined
+      || rec['grants'] !== undefined
+      || plan?.['entitlements'] !== undefined
+      || plan?.['grants'] !== undefined
+      || action?.['entitlements'] !== undefined
+    const hasName = readString(rec, ['name', 'title', 'plan_name', 'planName']) !== undefined
+      || (plan !== undefined && readString(plan, ['name', 'title', 'plan_name', 'planName']) !== undefined)
+    if (planId !== undefined && (hasEntitlements || hasName || isClaimAction)) {
+      const source: Record<string, unknown> = planSource ?? rec
+      const summary = parseZcodePlanSummary(
+        {
+          ...source,
+          plan_id: planId,
+          ...(readString(source, ['name', 'title', 'plan_name', 'planName']) === undefined
+            ? { name: readString(rec, ['name', 'title', 'plan_name', 'planName']) ?? campaignTitle ?? planId }
+            : {}),
+          ...(readString(source, ['entitlements', 'grants']) === undefined && hasEntitlements
+            ? {
+              entitlements: rec['entitlements'] ?? rec['grants']
+                ?? plan?.['entitlements'] ?? plan?.['grants']
+                ?? action?.['entitlements'],
+            }
+            : {}),
+        },
+        context,
+      )
+      add(summary)
+    }
+    for (const [key, value] of Object.entries(rec)) {
+      if (key === 'plan' || key === 'action') continue
+      if (value !== null && typeof value === 'object') visit(value, context, depth + 1)
+    }
+    if (plan !== undefined) visit(plan, context, depth + 1)
+    if (action !== undefined) visit(action, context, depth + 1)
+  }
+  visit(payload, {}, 0)
+  return [...byId.values()]
+}
+
+/** 解析 billing 响应中的当前生效套餐。 */
+function parseZcodeActivePlans(payload: unknown): ZcodeActivePlan[] {
+  if (!isRecord(payload)) return []
+  const data = isRecord(payload['data']) ? payload['data'] : undefined
+  const rawPlans = Array.isArray(data?.['plans'])
+    ? data['plans']
+    : (Array.isArray(payload['plans']) ? payload['plans'] : [])
+  const out: ZcodeActivePlan[] = []
+  for (const item of rawPlans) {
+    if (!isRecord(item)) continue
+    const planId = readString(item, ['plan_id', 'planId'])
+    if (planId === undefined) continue
+    const userPlanId = readString(item, ['user_plan_id', 'userPlanId', 'id']) ?? planId
+    const name = readString(item, ['name', 'title', 'plan_name', 'planName']) ?? planId
+    const status = readString(item, ['status', 'state']) ?? ''
+    const startsAt = toZcodeEpochMs(item['starts_at'] ?? item['startsAt'] ?? item['start_at'] ?? item['startAt'])
+    const endsAt = toZcodeEpochMs(item['ends_at'] ?? item['endsAt'] ?? item['end_at'] ?? item['endAt'])
+    out.push({
+      userPlanId,
+      planId,
+      name,
+      status,
+      ...(startsAt === undefined ? {} : { startsAt }),
+      ...(endsAt === undefined ? {} : { endsAt }),
+      grants: parseZcodeGrants(item['entitlements'] ?? item['grants'], name),
+    })
+  }
+  return out
+}
+
+/**
+ * 汇总可领套餐（preview + marketing/touch）、当前生效套餐与验证码配置。
+ *
+ * 单个子源失败只写进 `warnings`，不阻塞其余子源；
+ * 仅当 preview 与 marketing **同时失败且二者都无结果** 时抛错。
+ */
+export async function collectZcodeClaimablePlans(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+  options: { fetcher?: typeof fetch } = {},
+): Promise<ZcodeClaimableResult> {
+  const fetchImpl = options.fetcher ?? fetch
+  const appVersion = resolveZcodeAppVersion(credential.extras[EXTRA_APP_VERSION])
+  const auth = `Bearer ${credential.accessToken}`
+
+  await reportZcodeActivationEvents(credential, signal, fetchImpl)
+
+  const warnings: string[] = []
+  const getJson = async (url: string): Promise<{ status: number; ok: boolean; body?: unknown; error?: string }> => {
+    try {
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        headers: buildZcodeHeaders(credential, { authorization: auth, json: false }),
+        signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      })
+      const text = await res.text().catch(() => '')
+      if (!res.ok) {
+        return { status: res.status, ok: false, error: `HTTP ${res.status}${text.trim() === '' ? '' : ` ${text.trim().slice(0, 120)}`}` }
+      }
+      if (text.trim() === '') return { status: res.status, ok: true, body: undefined }
+      try {
+        return { status: res.status, ok: true, body: JSON.parse(text) as unknown }
+      } catch {
+        return { status: res.status, ok: false, error: 'HTTP 200 响应不是合法 JSON' }
+      }
+    } catch (error) {
+      return { status: 0, ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  const previewUrl = `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32-x64`
+  const currentUrl = `${ZCODE_BILLING_CURRENT_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32-x64`
+  const balanceUrl = `${ZCODE_BILLING_BALANCE_URL}?app_version=${encodeURIComponent(appVersion)}`
+
+  const [previewRes, marketingRes, currentRes, balanceRes, captcha] = await Promise.all([
+    getJson(previewUrl),
+    getJson(ZCODE_MARKETING_TOUCH_URL),
+    getJson(currentUrl),
+    getJson(balanceUrl),
+    fetchZcodeCaptchaConfig(signal, { fetcher: fetchImpl }),
+  ])
+
+  let previewFailed = false
+  let marketingFailed = false
+  let previewPlans: ZcodePlanSummary[] = []
+  let marketingPlans: ZcodePlanSummary[] = []
+
+  if (previewRes.ok) {
+    previewPlans = parseZcodePreviewPlans(previewRes.body)
+  } else if (previewRes.status === 404) {
+    previewPlans = []
+  } else {
+    previewFailed = true
+    warnings.push(`billing/preview 查询失败：${previewRes.error ?? `HTTP ${previewRes.status}`}`)
+  }
+
+  if (marketingRes.ok) {
+    marketingPlans = parseZcodeMarketingPlans(marketingRes.body)
+  } else {
+    marketingFailed = true
+    warnings.push(`marketing/touch 查询失败：${marketingRes.error ?? `HTTP ${marketingRes.status}`}`)
+  }
+
+  if (previewFailed && marketingFailed && previewPlans.length === 0 && marketingPlans.length === 0) {
+    throw new ProviderError({
+      provider: 'zcode',
+      retryable: true,
+      kind: 'server',
+      message: `ZCode 可领套餐查询失败（preview 与 marketing 均失败）：${warnings.join('；')}`,
+    })
+  }
+
+  const merged = new Map<string, ZcodePlanSummary>()
+  for (const plan of previewPlans) {
+    const existing = merged.get(plan.planId)
+    merged.set(plan.planId, existing === undefined ? plan : mergeZcodePlanSummary(existing, plan))
+  }
+  for (const plan of marketingPlans) {
+    const existing = merged.get(plan.planId)
+    merged.set(plan.planId, existing === undefined ? plan : mergeZcodePlanSummary(existing, plan))
+  }
+  const claimable = [...merged.values()].sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority
+    return a.planId.localeCompare(b.planId)
+  })
+
+  if (!currentRes.ok) {
+    if (currentRes.status !== 404) {
+      warnings.push(`billing/current 查询失败：${currentRes.error ?? `HTTP ${currentRes.status}`}`)
+    }
+  }
+  if (!balanceRes.ok) {
+    if (balanceRes.status !== 404) {
+      warnings.push(`billing/balance 查询失败：${balanceRes.error ?? `HTTP ${balanceRes.status}`}`)
+    }
+  }
+
+  const activeMap = new Map<string, ZcodeActivePlan>()
+  for (const source of [currentRes.body, balanceRes.body]) {
+    if (!source) continue
+    for (const plan of parseZcodeActivePlans(source)) {
+      const key = plan.userPlanId !== '' ? plan.userPlanId : plan.planId
+      if (!activeMap.has(key)) activeMap.set(key, plan)
+    }
+  }
+
+  return {
+    claimable,
+    active: [...activeMap.values()],
+    captcha,
+    warnings,
+  }
+}
+
+/**
+ * 正式提交领卡（需要阿里云验证码参数）。
+ *
+ * 错误码映射（上游实测）：
+ * 0 成功 / 1003 已领取 / 1001 套餐不存在 / 1002 活动结束或未开始 /
+ * 1004 不符合条件 / 1005 名额已领完 / 3001 参数无效 / 3007 验证码失效 / 401 登录过期。
+ */
+export async function submitZcodePlanClaim(
+  credential: ProviderCredential,
+  input: { planId: string; captchaVerifyParam: string; captchaRegion?: string },
+  signal: AbortSignal,
+  options: { fetcher?: typeof fetch } = {},
+): Promise<ZcodeClaimSubmitResult> {
+  const planId = typeof input.planId === 'string' ? input.planId.trim() : ''
+  const captchaVerifyParam = typeof input.captchaVerifyParam === 'string' ? input.captchaVerifyParam.trim() : ''
+  if (planId === '') {
+    throw new ProviderError({ provider: 'zcode', kind: 'bad_request', message: '缺少 planId' })
+  }
+  if (captchaVerifyParam === '') {
+    throw new ProviderError({ provider: 'zcode', kind: 'bad_request', message: '缺少验证码校验参数' })
+  }
+  const fetchImpl = options.fetcher ?? fetch
+  const headers = buildZcodeHeaders(credential, {
+    authorization: `Bearer ${credential.accessToken}`,
+  })
+  headers['X-Aliyun-Captcha-Verify-Param'] = captchaVerifyParam
+  const captchaRegion = typeof input.captchaRegion === 'string' ? input.captchaRegion.trim() : ''
+  if (captchaRegion !== '') headers['X-Aliyun-Captcha-Verify-Region'] = captchaRegion
+
+  const res = await fetchImpl(ZCODE_BILLING_CLAIM_URL, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ plan_id: planId }),
+    signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+  })
+  const text = await res.text().catch(() => '')
+
+  if (
+    (res.status === 401 || res.status === 403)
+    && (res.headers.get('x-aliyun-captcha-verify-param') !== null || /captcha/i.test(text))
+  ) {
+    return {
+      ok: false,
+      alreadyClaimed: false,
+      challenge: true,
+      code: -2,
+      planId,
+      message: '触发阿里云人机验证挑战，需要完成交互式滑动验证',
+    }
+  }
+
+  let parsed: Record<string, unknown> | undefined
+  try {
+    const raw: unknown = JSON.parse(text)
+    if (isRecord(raw)) parsed = raw
+  } catch {
+    parsed = undefined
+  }
+  const data = parsed !== undefined && isRecord(parsed['data']) ? parsed['data'] : undefined
+  const rawCode = parsed?.['code']
+  let code: number | undefined
+  if (typeof rawCode === 'number' && Number.isFinite(rawCode)) code = rawCode
+  else if (typeof rawCode === 'string' && /^\d+$/.test(rawCode.trim())) code = Number(rawCode.trim())
+  if (code === undefined) {
+    const business = extractZcodeBusinessCode(text)
+    if (business !== undefined) code = Number(business)
+  }
+  const upstreamMessage = (parsed === undefined ? undefined : readString(parsed, ['msg', 'message']))
+    ?? (data === undefined ? undefined : readString(data, ['msg', 'message']))
+  const name = (data === undefined ? undefined : readString(data, ['name', 'plan_name', 'planName']))
+    ?? (parsed === undefined ? undefined : readString(parsed, ['name', 'plan_name', 'planName']))
+  const startsAt = toZcodeEpochMs(data?.['starts_at'] ?? data?.['startsAt'] ?? parsed?.['starts_at'] ?? parsed?.['startsAt'])
+  const endsAt = toZcodeEpochMs(data?.['ends_at'] ?? data?.['endsAt'] ?? parsed?.['ends_at'] ?? parsed?.['endsAt'])
+  const base = {
+    planId,
+    ...(name === undefined ? {} : { name }),
+    ...(startsAt === undefined ? {} : { startsAt }),
+    ...(endsAt === undefined ? {} : { endsAt }),
+  }
+
+  switch (code) {
+    case 0:
+      return { ok: true, alreadyClaimed: false, code: 0, ...base, message: '领取成功' }
+    case 1003:
+      return { ok: true, alreadyClaimed: true, code: 1003, ...base, message: '已领取过该套餐' }
+    case 1001:
+      return { ok: false, alreadyClaimed: false, code: 1001, ...base, message: '套餐不存在' }
+    case 1002:
+      return { ok: false, alreadyClaimed: false, code: 1002, ...base, message: '活动已结束或尚未开始' }
+    case 1004:
+      return { ok: false, alreadyClaimed: false, code: 1004, ...base, message: '当前账号不符合领取条件' }
+    case 1005:
+      return { ok: false, alreadyClaimed: false, code: 1005, ...base, message: '当前名额已领完' }
+    case 3001:
+      return { ok: false, alreadyClaimed: false, code: 3001, ...base, message: '参数无效' }
+    case 3007:
+      return {
+        ok: false,
+        alreadyClaimed: false,
+        captchaRejected: true,
+        code: 3007,
+        ...base,
+        message: '验证码校验失败（参数过期或已使用），请重新验证',
+      }
+    case 401:
+      return { ok: false, alreadyClaimed: false, code: 401, ...base, message: '登录已过期，请刷新或重登' }
+    default: {
+      const fallbackCode = code ?? res.status
+      const message = upstreamMessage
+        ?? (code === undefined ? `领取失败（HTTP ${res.status}）` : `领取失败（code=${code}）`)
+      return { ok: false, alreadyClaimed: false, code: fallbackCode, ...base, message }
+    }
   }
 }
