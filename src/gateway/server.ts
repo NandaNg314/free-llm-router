@@ -54,6 +54,17 @@ import {
 } from './payload.js'
 import { BodyTooLargeError, readJsonCapped } from './body.js'
 import { resolveSafetyFor, safetyConfigFor } from './safety.js'
+import {
+  PrivacyRedactBlockedError,
+  PrivacyRedactFailClosedError,
+  defaultStoredPrivacyRedactConfig,
+  readRuntimePrivacyRedactConfig,
+  redactOutboundChatRequest,
+  toPublicPrivacyRedactConfig,
+  wrapPrivacyRestoreSseStream,
+  type PrivacyRedactSession,
+  type RuntimePrivacyRedactConfig,
+} from './privacy-redact.js'
 import { throttleUpstream } from './throttle.js'
 import { ERROR_CHECK_FRAMES, ERROR_HINT_PATTERN, aggregateSse, createFrameTranslator, detectErrorFrame, doneFrame, errorFrame, isEmptyAssistantTurn, mayHaveUsage, parseSseLine, sseHeaders, translateFrame } from './stream.js'
 import { jsonError, parseRetryAfterMs } from './http.js'
@@ -1112,6 +1123,79 @@ function recordStreamFailure(
   if (ctx !== undefined) ctx.waitUntil(t)
 }
 
+/**
+ * 在请求发往具体上游供应商之前执行隐私脱敏。
+ *
+ * 放在具体供应商分支入口（buddy 与 handleProviderChat），确保：
+ * 1. 按真实目标 `providerId` 精确判定 `providerScope`（支持豁免信任供应商）；
+ * 2. 聚合路由 / 统一模型映射 / 跨渠道容灾切换目标供应商时，均基于原始 `rawBody` 独立评估，绝不重复打码。
+ */
+async function applyOutboundPrivacyRedact(params: {
+  env: Env
+  rawBody: unknown
+  providerId: string
+  model: string
+  signal?: AbortSignal
+}): Promise<
+  | { ok: true; body: unknown; session?: PrivacyRedactSession }
+  | { ok: false; response: Response }
+> {
+  const { env, rawBody, providerId, model, signal } = params
+  if (env.ACCOUNT_POOL === undefined) {
+    return { ok: true, body: rawBody }
+  }
+  let config: RuntimePrivacyRedactConfig
+  try {
+    config = await readRuntimePrivacyRedactConfig(env.ACCOUNT_POOL, async () => {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')) as DurableObjectStub<AccountPoolDO> & {
+        getRuntimePrivacyRedactConfig?: () => Promise<RuntimePrivacyRedactConfig>
+      }
+      if (typeof cnPool.getRuntimePrivacyRedactConfig !== 'function') {
+        return toPublicPrivacyRedactConfig(defaultStoredPrivacyRedactConfig())
+      }
+      return await cnPool.getRuntimePrivacyRedactConfig()
+    })
+  } catch (err) {
+    console.warn(
+      '[privacy-redact] 读取隐私脱敏配置失败，回落关闭态：',
+      err instanceof Error ? err.message : String(err),
+    )
+    return { ok: true, body: rawBody }
+  }
+
+  try {
+    const res = await redactOutboundChatRequest({
+      rawBody,
+      providerId,
+      model,
+      config,
+      salt: typeof env.CREDENTIAL_KEY === 'string' ? env.CREDENTIAL_KEY : '',
+      ...(signal !== undefined ? { signal } : {}),
+    })
+    return {
+      ok: true,
+      body: res.body,
+      ...(res.session !== undefined ? { session: res.session } : {}),
+    }
+  } catch (err) {
+    if (err instanceof PrivacyRedactBlockedError) {
+      return { ok: false, response: jsonError(err.status, err.message, err.code) }
+    }
+    if (err instanceof PrivacyRedactFailClosedError) {
+      return { ok: false, response: jsonError(err.status, err.message, err.code) }
+    }
+    // 兜底 Fail-Closed：一旦已启用脱敏，内部未预期异常绝不放行明文
+    return {
+      ok: false,
+      response: jsonError(
+        503,
+        `隐私脱敏处理异常（Fail-Closed）：${err instanceof Error ? err.message : String(err)}`,
+        'privacy_redaction_unavailable',
+      ),
+    }
+  }
+}
+
 export async function handleChatCompletions(
   request: Request,
   env: Env,
@@ -1519,10 +1603,24 @@ export async function handleChatCompletions(
   // `expiring/` 前缀剥掉后 provider 仍是默认供应商，但 `model` 已经从
   // `expiring/kimi-k3.1-pro` 变成 `kimi-k3.1-pro` —— 那时**必须**改写请求体，
   // 否则上游照样收到带 `expiring/` 的模型名（2026-11-07 线上事故：traceId=246c9152）。
+  // ── 隐私脱敏（buddy 路径）：不原地修改 rawBody，保留原文给跨渠道容灾按目标供应商重新判定 ──
+  const buddyPrivacy = await applyOutboundPrivacyRedact({
+    env,
+    rawBody,
+    providerId: DEFAULT_PROVIDER,
+    model,
+    signal: request.signal,
+  })
+  if (!buddyPrivacy.ok) {
+    return { response: buddyPrivacy.response }
+  }
+  const buddyRedactedBody = buddyPrivacy.body
+  const buddyPrivacySession = buddyPrivacy.session
+
   const upstreamBody =
-    model !== rawModel && rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
-      : rawBody
+    model !== rawModel && buddyRedactedBody !== null && typeof buddyRedactedBody === 'object' && !Array.isArray(buddyRedactedBody)
+      ? { ...(buddyRedactedBody as Record<string, unknown>), model }
+      : buddyRedactedBody
 
   let prepared: string
   try {
@@ -2435,7 +2533,7 @@ export async function handleChatCompletions(
       : screenedBuddy.stream
 
     return {
-      response: await streamResponse(buddyStream, {
+      response: await streamResponse(wrapPrivacyRestoreSseStream(buddyStream, buddyPrivacySession), {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
@@ -3119,13 +3217,28 @@ export async function handleProviderChat(input: {
   }
 
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(activeRealm))
+
+  // ── 隐私脱敏（具名/聚合供应商路径）：保留原始 rawBody 供跨渠道容灾重新判定 ──
+  const providerPrivacy = await applyOutboundPrivacyRedact({
+    env,
+    rawBody,
+    providerId,
+    model,
+    signal: request.signal,
+  })
+  if (!providerPrivacy.ok) {
+    return { response: providerPrivacy.response }
+  }
+  const providerRedactedBody = providerPrivacy.body
+  const providerPrivacySession = providerPrivacy.session
+
   // ⚠️ 与 WorkBuddy 路径同理：请求体里的 `model` 必须换成**去前缀**的裸名。
   // 各 provider 的 `chat()` 会把它直接放进上游请求，带前缀会被上游判为
   // 「没有这个模型」—— 而这个错误又会被记成模型级冷却（见上面的长注释）。
   const body =
-    rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
-      : (rawBody as Record<string, unknown>)
+    providerRedactedBody !== null && typeof providerRedactedBody === 'object' && !Array.isArray(providerRedactedBody)
+      ? { ...(providerRedactedBody as Record<string, unknown>), model }
+      : (providerRedactedBody as Record<string, unknown>)
   const tried = input.tried
   const requestStartedAt = Date.now()
   let lastError: { status: number; message: string; kind?: string } | undefined
@@ -3486,7 +3599,7 @@ export async function handleProviderChat(input: {
             }
             const startedAt2 = Date.now()
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(wrapPrivacyRestoreSseStream(peekedRetry.stream, providerPrivacySession), {
                 // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
                 //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
                 clientGone: () => request.signal.aborted,
@@ -3849,7 +3962,7 @@ export async function handleProviderChat(input: {
             }
             const startedAt2 = Date.now()
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(wrapPrivacyRestoreSseStream(peekedRetry.stream, providerPrivacySession), {
                 onFirstChunk: () => {
                   const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -4252,7 +4365,7 @@ export async function handleProviderChat(input: {
       : screened.stream
 
     return {
-      response: await streamResponse(providerStream, {
+      response: await streamResponse(wrapPrivacyRestoreSseStream(providerStream, providerPrivacySession), {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
