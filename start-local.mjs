@@ -31,6 +31,7 @@ import {
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { randomBytes } from 'node:crypto'
+import { createRequire } from 'node:module'
 import { spawn, spawnSync } from 'node:child_process'
 import { networkInterfaces } from 'node:os'
 import net from 'node:net'
@@ -325,16 +326,56 @@ export function parseEnvText(text) {
 }
 
 /**
+ * 读取已有 `data/router.db` 中的 `server/credential_key`（纯只读 + 延迟加载 `node:sqlite`，
+ * 保证低版本 Node 在运行版本检测前不会崩溃，且跨 Docker ↔ 本地版迁移缺少 `CREDENTIAL_KEY`
+ * 时不会生成新密钥把库内旧密钥盖掉）。
+ */
+export function readStoredCredentialKeyFromDb(dataDir = DATA_DIR) {
+  const dbPath = join(dataDir, 'router.db')
+  if (!existsSync(dbPath)) return ''
+  let db
+  try {
+    const req = createRequire(import.meta.url)
+    const { DatabaseSync } = req('node:sqlite')
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const row = db
+      .prepare("SELECT value FROM system_kv WHERE prefix = 'server' AND key = 'credential_key'")
+      .get()
+    if (!row || typeof row.value !== 'string' || row.value.trim() === '') return ''
+    let parsed = row.value
+    try {
+      const maybe = JSON.parse(row.value)
+      if (typeof maybe === 'string') parsed = maybe
+    } catch {
+      // 兼容非 JSON 裸字符串
+    }
+    return parsed.trim()
+  } catch {
+    return ''
+  } finally {
+    try { db?.close() } catch {}
+  }
+}
+
+/**
  * 读取或补全 `.env`。
  *
  * - 若已有 `API_KEY` 与 `CREDENTIAL_KEY`，绝不改写磁盘上的 `.env`（原样保留 BOM/注释/自定义项）；
- * - 若缺失其中某项，仅在原文件末尾追加缺失项，绝不覆盖任何已有键值或注释行。
+ * - 若缺失 `CREDENTIAL_KEY`，优先从已有 `data/router.db` 只读回填旧密钥（迁移防呆），查无旧密钥才新生成；
+ * - 若仅缺失某项，仅在原文件末尾追加缺失项，绝不覆盖任何已有键值或注释行。
  */
-export function loadOrCreateEnv(envFile = ENV_FILE) {
+export function loadOrCreateEnv(
+  envFile = ENV_FILE,
+  dataDir = dirname(resolve(envFile)) === HERE ? DATA_DIR : join(dirname(resolve(envFile)), 'data'),
+) {
   if (!existsSync(envFile)) {
+    const dbCredKey = readStoredCredentialKeyFromDb(dataDir)
+    if (dbCredKey) {
+      console.log('ℹ️  检测到已有数据库中的凭据加密密钥，已自动回填至 .env 以保持历史账号可读。')
+    }
     const values = {
       API_KEY: `sk-${randomBytes(24).toString('base64url')}`,
-      CREDENTIAL_KEY: randomBytes(32).toString('base64url'),
+      CREDENTIAL_KEY: dbCredKey || randomBytes(32).toString('base64url'),
     }
     const body = [
       '# free-llm-router 本地版配置（自动生成）',
@@ -368,7 +409,11 @@ export function loadOrCreateEnv(envFile = ENV_FILE) {
     missingLines.push(`API_KEY=${values.API_KEY}`)
   }
   if (!values.CREDENTIAL_KEY) {
-    values.CREDENTIAL_KEY = randomBytes(32).toString('base64url')
+    const dbCredKey = readStoredCredentialKeyFromDb(dataDir)
+    if (dbCredKey) {
+      console.log('ℹ️  检测到已有数据库中的凭据加密密钥，已自动回填至 .env 以保持历史账号可读。')
+    }
+    values.CREDENTIAL_KEY = dbCredKey || randomBytes(32).toString('base64url')
     missingLines.push(`CREDENTIAL_KEY=${values.CREDENTIAL_KEY}`)
   }
 

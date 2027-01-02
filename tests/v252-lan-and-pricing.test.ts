@@ -6,7 +6,8 @@ import test from 'node:test'
 import { isIpAllowedByLanAcl, normalizeRemoteIp, parseLanAllowCidr } from '../src/server/lan-acl.js'
 import { startServer } from '../src/server/index.js'
 import { APP_VERSION } from '../src/version.js'
-import { listLanIpv4Addresses, resolveLaunchConfig } from '../start-local.mjs'
+import { listLanIpv4Addresses, loadOrCreateEnv, parseEnvText, resolveLaunchConfig } from '../start-local.mjs'
+import { DatabaseSync } from 'node:sqlite'
 import {
   USD_TO_CNY,
   estimateModelOfficialCostUsd,
@@ -247,4 +248,43 @@ test('official-pricing: 模型归一化、精确边界匹配与覆盖率汇总',
   assert.equal(fmtOfficialMoney(10, 'usd'), '$10.00')
   assert.equal(fmtOfficialMoney(10, 'cny'), `¥${(10 * USD_TO_CNY).toFixed(2)}`)
   assert.equal(fmtOfficialMoney(Number.MAX_VALUE, 'cny'), '¥0.00')
+})
+
+test('start-local: loadOrCreateEnv 缺失 CREDENTIAL_KEY 时优先从已有 router.db 只读回填', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flr-env-backfill-'))
+  const dataDir = path.join(tmpDir, 'data')
+  fs.mkdirSync(dataDir, { recursive: true })
+  const dbPath = path.join(dataDir, 'router.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`CREATE TABLE system_kv (prefix TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (prefix, key))`)
+  db.prepare(`INSERT INTO system_kv (prefix, key, value) VALUES (?, ?, ?)`).run(
+    'server',
+    'credential_key',
+    JSON.stringify('existing-db-key-test'),
+  )
+  db.close()
+
+  try {
+    // 情形 1：.env 存在但缺少 CREDENTIAL_KEY
+    const env1 = path.join(tmpDir, '.env')
+    fs.writeFileSync(env1, 'API_KEY=sk-keep-me\n', 'utf8')
+    const r1 = loadOrCreateEnv(env1, dataDir)
+    assert.equal(r1.API_KEY, 'sk-keep-me')
+    assert.equal(r1.CREDENTIAL_KEY, 'existing-db-key-test')
+    assert.equal(parseEnvText(fs.readFileSync(env1, 'utf8')).CREDENTIAL_KEY, 'existing-db-key-test')
+
+    // 情形 2：.env 不存在但 data/router.db 已有密钥
+    fs.unlinkSync(env1)
+    const r2 = loadOrCreateEnv(env1, dataDir)
+    assert.equal(r2.CREDENTIAL_KEY, 'existing-db-key-test')
+    assert.ok(r2.API_KEY && r2.API_KEY.startsWith('sk-'))
+
+    // 情形 3：.env 已有自己的 CREDENTIAL_KEY，不得被覆盖
+    const env3 = path.join(tmpDir, '.env.custom')
+    fs.writeFileSync(env3, 'API_KEY=sk-a\nCREDENTIAL_KEY=explicit-env-key\n', 'utf8')
+    const r3 = loadOrCreateEnv(env3, dataDir)
+    assert.equal(r3.CREDENTIAL_KEY, 'explicit-env-key')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })

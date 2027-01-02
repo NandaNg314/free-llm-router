@@ -247,6 +247,13 @@ export class TuringPersonaBroker {
     return this.running
   }
 
+  /** 热更新 L3 本地重签刷新周期（毫秒），不重置内存 `token_b` 会话缓存。 */
+  setRefreshIntervalMs(ms: number): void {
+    if (Number.isInteger(ms) && ms >= 30_000 && ms <= 3_600_000) {
+      this.opts.refreshIntervalMs = ms
+    }
+  }
+
   /**
    * 返回指定账号集合的脱敏运行状态快照。
    * 仅暴露 K28 前 10 位前缀、K28 到期时间、令牌长度与签发/更新时间，

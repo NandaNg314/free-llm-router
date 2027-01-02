@@ -232,6 +232,7 @@ export function installNodePersonaRuntime(opts: NodePersonaRuntimeOptions): Node
   let current = buildEffectiveConfig(opts.env, undefined)
   let labelText = ''
   let broker: TuringPersonaBroker | undefined
+  let activeProxyKey = ''
   let brokerReader: DeviceTokenFileReader | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let activeRound: Promise<{ attempted: boolean; fatalError?: string }> | undefined
@@ -465,6 +466,7 @@ export function installNodePersonaRuntime(opts: NodePersonaRuntimeOptions): Node
 
     if (!current.config.enabled) {
       broker = undefined
+      activeProxyKey = ''
       lastKnownUids = []
       readyUids.clear()
       configureStrictAccountIsolation({ enabled: false, managedUids: [] })
@@ -488,9 +490,14 @@ export function installNodePersonaRuntime(opts: NodePersonaRuntimeOptions): Node
     seedReadyUidsFromDisk(uids)
     syncStrictIsolation(uids)
 
-    // 构建新 broker 实例前若旧轮仍在跑，TuringPersonaBroker.ensureTokens 开头也会 mergeDiskPersonas 合并最新落盘状态。
-    const b = buildBroker()
-    broker = b
+    // 仅当代理出口变化或尚未创建实例时才重建 broker；仅改刷新周期/白名单时原地复用，保留内存 token_b 会话缓存。
+    const nextProxyKey = `${current.proxy.mode}|${current.proxy.url?.href ?? ''}|${current.proxy.failClosedError ?? ''}`
+    if (!broker || nextProxyKey !== activeProxyKey) {
+      broker = buildBroker()
+      activeProxyKey = nextProxyKey
+    } else {
+      broker.setRefreshIntervalMs(current.config.refreshIntervalMs)
+    }
 
     if (hasEnvFile) {
       console.log(
@@ -785,6 +792,7 @@ export function installNodePersonaRuntime(opts: NodePersonaRuntimeOptions): Node
       roundAbort?.abort()
       roundAbort = undefined
       broker = undefined
+      activeProxyKey = ''
       readyUids.clear()
       labelText = ''
       registerPersonaBrokerController(undefined)
